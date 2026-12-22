@@ -1,5 +1,6 @@
 ﻿import React, { useState, useEffect, useRef, useCallback } from 'react';
 import api from '../lib/api';
+import { openReceiptTab, RECEIPT_TAB_BLOCKED_MSG } from '../lib/receiptTab';
 import { downloadBlobResponse } from '../lib/download';
 import { getCached, setCached } from '../lib/pageCache';
 import { copyText } from '../lib/clipboard';
@@ -45,12 +46,13 @@ import {
   TableRow,
 } from './ui/table';
 import { toast } from 'sonner';
-import { Plus, Search, Upload, Eye, ExternalLink, Edit, GraduationCap, Filter, FileUp, Download, CheckCircle, XCircle, ArrowRight, ArrowLeft, CreditCard, User, BookOpen, KeyRound, RefreshCw, Copy, EyeOff, Loader2, UserX, UserCheck, AlertCircle, ChevronLeft, ChevronRight, MoreVertical } from 'lucide-react';
+import { Printer, Plus, Search, Upload, Eye, ExternalLink, Edit, GraduationCap, Filter, FileUp, Download, CheckCircle, XCircle, ArrowRight, ArrowLeft, CreditCard, User, BookOpen, KeyRound, RefreshCw, Copy, EyeOff, Loader2, UserX, UserCheck, AlertCircle, ChevronLeft, ChevronRight, MoreVertical } from 'lucide-react';
 import {
   DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem,
 } from './ui/dropdown-menu';
 import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
+import TransferCertificateDialog from './TransferCertificateDialog';
 
 const ONBOARDING_STEPS = [
   { id: 1, title: 'Student Details', icon: User },
@@ -98,6 +100,7 @@ const StudentsPage = () => {
   const [filterSection, setFilterSection] = useState('');
   const [filterStatus, setFilterStatus] = useState('active'); // active | inactive | all
   const [showDeactivateDialog, setShowDeactivateDialog] = useState(false);
+  const [tcStudent, setTcStudent] = useState(null);   // student whose Transfer Certificate dialog is open
   const [deactivateTarget, setDeactivateTarget] = useState(null);
   const [deactivateLoading, setDeactivateLoading] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
@@ -387,7 +390,11 @@ const StudentsPage = () => {
     docFileInputRefs.current[docType].click();
   };
 
-  const handleOnbComplete = async () => {
+  // printAfter=true is "Complete Admission & Print": everything is saved first, then the receipt opens in a new tab.
+  const onbInFlight = useRef(false);
+  const handleOnbComplete = async (printAfter = false) => {
+    if (onbInFlight.current) return;   // ignore a second click while the admission is being saved
+    onbInFlight.current = true;
     setOnbLoading(true);
     try {
       // 1. Complete the onboarding → creates student + ledger entries
@@ -437,12 +444,12 @@ const StudentsPage = () => {
 
       setOnbResult({ ...admissionResult, receipt_number: receiptNumber, admission_payment_id: admissionPaymentId });
       setOnbStep(5);
-      if (admissionPaymentId) openReceiptPreview(admissionPaymentId, receiptNumber);
+      if (admissionPaymentId) openReceiptPreview(admissionPaymentId, receiptNumber, printAfter === true);
       fetchStudents(page, searchTerm);
       toast.success(`Student admitted! Admission No: ${admissionResult.admission_number}`);
     } catch (err) {
       toast.error(err.response?.data?.detail || 'Failed to complete admission');
-    } finally { setOnbLoading(false); }
+    } finally { onbInFlight.current = false; setOnbLoading(false); }
   };
 
   const handleToggleWebLogin = async (studentId, currentEnabled) => {
@@ -466,12 +473,14 @@ const StudentsPage = () => {
     }
   };
 
-  const openReceiptPreview = async (paymentId, receiptNumber) => {
+  const openReceiptPreview = async (paymentId, receiptNumber, openTab = false) => {
     if (!paymentId) return;
     try {
       const res = await api.get(`/fees/receipt/${paymentId}/pdf`, { responseType: 'blob' });
       const url = URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
       setReceiptPreview({ url, paymentId, receiptNumber });
+      // "Complete Admission & Print": open the receipt in a new tab so it can be printed straight away.
+      if (openTab && !openReceiptTab(url)) toast.info(RECEIPT_TAB_BLOCKED_MSG);
     } catch {
       toast.error('Receipt generated but preview failed.');
     }
@@ -1135,6 +1144,11 @@ const StudentsPage = () => {
                               <Edit className="h-4 w-4 mr-2" /> Edit
                             </DropdownMenuItem>
                           )}
+                          {(isAdmin || isAccountant) && (
+                            <DropdownMenuItem onClick={() => setTcStudent(student)} data-testid={`tc-${student.student_id}`}>
+                              <FileUp className="h-4 w-4 mr-2" /> Transfer Certificate
+                            </DropdownMenuItem>
+                          )}
                           {isAdmin && student.is_active && (
                             <DropdownMenuItem className="text-red-600 focus:text-red-700 focus:bg-red-50" onClick={() => { setDeactivateTarget(student); setShowDeactivateDialog(true); }} data-testid={`deactivate-${student.student_id}`}>
                               <UserX className="h-4 w-4 mr-2" /> Deactivate
@@ -1200,6 +1214,12 @@ const StudentsPage = () => {
       )}
 
       {/* ===== DEACTIVATION CONFIRMATION ===== */}
+      {tcStudent && (
+        <TransferCertificateDialog
+          student={tcStudent} open={!!tcStudent} canIssue={isAdmin}
+          onClose={() => setTcStudent(null)} onChanged={() => fetchStudents(1)} />
+      )}
+
       <Dialog open={showDeactivateDialog} onOpenChange={setShowDeactivateDialog}>
         <DialogContent className="max-w-md">
           <DialogHeader>
@@ -1749,7 +1769,7 @@ const StudentsPage = () => {
               <DialogFooter>
                 <Button variant="outline" onClick={() => setOnbStep(3)}><ArrowLeft className="h-4 w-4 mr-1" /> Back</Button>
                 <Button
-                  onClick={handleOnbComplete}
+                  onClick={() => handleOnbComplete(false)}
                   disabled={onbLoading || onbPaymentLoading}
                   className="bg-slate-900 hover:bg-slate-800 text-white"
                   data-testid="onb-complete"
@@ -1759,6 +1779,15 @@ const StudentsPage = () => {
                     : <CheckCircle className="h-4 w-4 mr-1" />
                   }
                   {onbPaymentLoading ? 'Recording Payment…' : onbLoading ? 'Completing Admission…' : 'Complete Admission & Collect Payment'}
+                </Button>
+                <Button
+                  onClick={() => handleOnbComplete(true)}
+                  disabled={onbLoading || onbPaymentLoading}
+                  className="bg-orange-500 hover:bg-orange-600 text-white"
+                  data-testid="onb-complete-print"
+                >
+                  <Printer className="h-4 w-4 mr-1" />
+                  Collect &amp; Print
                 </Button>
               </DialogFooter>
             </div>

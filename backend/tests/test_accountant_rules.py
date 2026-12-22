@@ -114,7 +114,8 @@ async def test_concession_refused_for_accountant_but_reaches_logic_for_admin(mon
     as_role(monkeypatch, fees, UserRole.ADMIN)
     with pytest.raises(HTTPException) as e:
         await fees.apply_concession(FakeRequest(body))
-    assert e.value.status_code == 404            # got past the role check (student simply not found)
+    # got past the role check: a concession now also needs a discount category, so the admin is asked for one
+    assert e.value.status_code == 400 and "category" in e.value.detail.lower()
 
 
 @pytest.mark.anyio

@@ -9,6 +9,7 @@ import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
+import FeesReports, { ScrollRow } from './FeesReports';
 import {
   Select,
   SelectContent,
@@ -245,17 +246,27 @@ const ReportsPage = () => {
           <div className="page-header-accent" />
           <div>
             <h1 className="text-2xl font-bold text-slate-900 tracking-tight">Reports</h1>
-            <p className="text-xs text-muted-foreground mt-0.5">Financial, academic and attendance analytics</p>
+            <p className="text-xs text-muted-foreground mt-0.5">Financial, collection, income, expense, academic and attendance reports</p>
           </div>
         </div>
       </div>
 
       <Tabs value={activeTab} onValueChange={setActiveTab}>
-        <TabsList className="mb-6 rounded-xl h-10 bg-slate-100">
-          <TabsTrigger value="financial" className="rounded-xl text-xs uppercase tracking-wider font-semibold" data-testid="financial-tab">Financial</TabsTrigger>
-          <TabsTrigger value="academic" className="rounded-xl text-xs uppercase tracking-wider font-semibold" data-testid="academic-tab">Academic</TabsTrigger>
-          <TabsTrigger value="attendance" className="rounded-xl text-xs uppercase tracking-wider font-semibold" data-testid="attendance-tab">Attendance</TabsTrigger>
+        <ScrollRow className="mb-6">
+        <TabsList className="rounded-xl h-10 bg-slate-100 w-max justify-start" data-testid="reports-top-tabs">
+          <TabsTrigger value="financial" className="rounded-xl text-xs uppercase tracking-wider font-semibold shrink-0" data-testid="financial-tab">Financial</TabsTrigger>
+          <TabsTrigger value="collection-reports" className="rounded-xl text-xs uppercase tracking-wider font-semibold shrink-0" data-testid="collection-reports-tab">Collection Reports</TabsTrigger>
+          <TabsTrigger value="income-reports" className="rounded-xl text-xs uppercase tracking-wider font-semibold shrink-0" data-testid="income-reports-tab">Income Reports</TabsTrigger>
+          <TabsTrigger value="other-finance-reports" className="rounded-xl text-xs uppercase tracking-wider font-semibold shrink-0" data-testid="other-finance-reports-tab">Other Finance Reports</TabsTrigger>
+          <TabsTrigger value="academic" className="rounded-xl text-xs uppercase tracking-wider font-semibold shrink-0" data-testid="academic-tab">Academic</TabsTrigger>
+          <TabsTrigger value="attendance" className="rounded-xl text-xs uppercase tracking-wider font-semibold shrink-0" data-testid="attendance-tab">Attendance</TabsTrigger>
         </TabsList>
+        </ScrollRow>
+
+        {/* The finance report categories: each shows its individual reports underneath (Fee Reports live under Fees → Reports) */}
+        <TabsContent value="collection-reports"><FeesReports groups={['collection']} /></TabsContent>
+        <TabsContent value="income-reports"><FeesReports groups={['income']} /></TabsContent>
+        <TabsContent value="other-finance-reports"><FeesReports groups={['financeOther']} /></TabsContent>
 
         {/* Financial Reports */}
         <TabsContent value="financial">
@@ -279,19 +290,19 @@ const ReportsPage = () => {
                     </button>
                   )}
                 </div>
-                <div className="flex flex-col sm:flex-row gap-4 items-end flex-wrap">
-                  <div className="space-y-2">
+                <div className="flex flex-col sm:flex-row gap-3 sm:gap-4 sm:items-end flex-wrap">
+                  <div className="space-y-2 w-full sm:w-auto">
                     <Label>Start Date</Label>
                     <SessionDatePicker value={startDate} onChange={setStartDate} data-testid="start-date" />
                   </div>
-                  <div className="space-y-2">
+                  <div className="space-y-2 w-full sm:w-auto">
                     <Label>End Date</Label>
                     <SessionDatePicker value={endDate} onChange={setEndDate} data-testid="end-date" />
                   </div>
-                  <Button onClick={fetchFinancialReport} disabled={loading} data-testid="generate-financial-btn">
+                  <Button className="w-full sm:w-auto" onClick={fetchFinancialReport} disabled={loading} data-testid="generate-financial-btn">
                     {loading ? 'Loading...' : 'Generate Report'}
                   </Button>
-                  <div className="flex gap-2">
+                  <div className="flex gap-2 w-full sm:w-auto [&>button]:flex-1 sm:[&>button]:flex-none">
                     <Button variant="outline" size="sm" onClick={() => downloadReport('/reports/financial/export', { format: 'pdf', ...(viewSession && { academic_year: viewSession }), ...(startDate && { start_date: startDate }), ...(endDate && { end_date: endDate }) }, 'financial-report.pdf')} data-testid="export-financial-pdf">
                       <Download className="h-4 w-4 mr-1" /> PDF
                     </Button>
@@ -379,6 +390,7 @@ const ReportsPage = () => {
               </div>
             </div>
           )}
+        
         </TabsContent>
 
         {/* Academic Reports */}
@@ -511,7 +523,7 @@ const ReportsPage = () => {
                     </button>
                   )}
                 </div>
-                <div className="flex flex-col sm:flex-row gap-4 items-end flex-wrap">
+                <div className="flex flex-col sm:flex-row gap-3 sm:gap-4 sm:items-end flex-wrap">
                   <div className="space-y-2">
                     <Label>Class</Label>
                     <Select value={attClass || "all"} onValueChange={(v) => setAttClass(v === "all" ? "" : v)}>
@@ -530,11 +542,11 @@ const ReportsPage = () => {
                     <Label>Single Date</Label>
                     <SessionDatePicker value={attDate} onChange={(v) => { setAttDate(v); if (v) { setAttStartDate(''); setAttEndDate(''); }}} data-testid="att-date" />
                   </div>
-                  <div className="space-y-2">
+                  <div className="space-y-2 w-full sm:w-auto">
                     <Label>Start Date</Label>
                     <SessionDatePicker value={attStartDate} onChange={(v) => { setAttStartDate(v); setAttDate(''); }} data-testid="att-start-date" />
                   </div>
-                  <div className="space-y-2">
+                  <div className="space-y-2 w-full sm:w-auto">
                     <Label>End Date</Label>
                     <SessionDatePicker value={attEndDate} onChange={(v) => { setAttEndDate(v); setAttDate(''); }} data-testid="att-end-date" />
                   </div>

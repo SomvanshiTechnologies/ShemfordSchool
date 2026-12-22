@@ -28,12 +28,13 @@ import { toast } from 'sonner';
 import {
   Search, CreditCard, FileText, AlertTriangle, Loader2, Mail,
   Settings, TrendingUp, ChevronDown, ChevronRight, CheckCircle2,
-  Clock, XCircle, Download, ExternalLink, Plus, Edit2, RefreshCw, BookOpen,
+  Clock, XCircle, Download, ExternalLink, Printer, Plus, Edit2, RefreshCw, BookOpen,
   Smartphone, Wifi, WifiOff, X, Trash2
 } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
 import { RazorpayCheckout } from './RazorpayCheckout';
 import FeesReports from './FeesReports';
+import { openReceiptTab, RECEIPT_TAB_BLOCKED_MSG } from '../lib/receiptTab';
 
 const FEE_COMPONENTS = [
   { key: 'registration_fee', label: 'Registration Fee', type: 'one_time', tip: 'One-time fee at time of inquiry/registration' },
@@ -47,7 +48,7 @@ const FEE_COMPONENTS = [
   { key: 'monthly_tuition', label: 'Monthly Tuition', type: 'monthly', tip: '1st month collected at admission; sibling discount applies, per Fee Config' },
   { key: 'e_learning_fee', label: 'E-Learning Fee (Digital Education)', type: 'monthly', tip: 'Billed every month alongside tuition; 1st month collected at admission' },
   { key: 'upgradation_fee', label: 'Upgradation Fee', type: 'one_time', tip: 'Charged when student is promoted to next class' },
-  { key: 'late_fee', label: 'Late Fee (per month)', type: 'monthly', tip: 'Penalty applied after due date if enabled' },
+  { key: 'late_fee', label: 'Fine per Day (Tuition)', type: 'monthly', tip: 'Charged for every day after the due date, on tuition only, with no maximum. Leave 0 for no fine.' },
 ];
 
 const TYPE_COLORS = {
@@ -109,7 +110,7 @@ const StatusBadge = ({ status }) => (
 
 const FeesPage = () => {
   const { user } = useAuth();
-  const { viewSession, sessionBounds } = useSession();
+  const { viewSession, sessionBounds, availableSessions } = useSession();
   const [searchParams] = useSearchParams();
   const isParent = user?.role === 'parent';
   const isStudent = user?.role === 'student';
@@ -151,7 +152,8 @@ const FeesPage = () => {
   // Payment dialog
   const [showPayDialog, setShowPayDialog] = useState(false);
   const [payLedgerIds, setPayLedgerIds] = useState([]);
-  const [payForm, setPayForm] = useState({ method: 'cash', transaction_id: '', remarks: '', payment_date: todayDDMMYYYY(), split_cash: '', split_online: '', partial_amount: '' });
+  const freshPayForm = () => ({ method: 'cash', transaction_id: '', remarks: '', payment_date: todayDDMMYYYY(), split_cash: '', split_online: '', partial_amount: '' });
+  const [payForm, setPayForm] = useState(freshPayForm);
   const [processingPayment, setProcessingPayment] = useState(false);
 
   // Admission fee payment dialog
@@ -184,7 +186,11 @@ const FeesPage = () => {
   // Concessions
   const [concessions, setConcessions] = useState([]);
   const [showConcessionDialog, setShowConcessionDialog] = useState(false);
-  const [concessionForm, setConcessionForm] = useState({ student_id: '', concession_percent: '', reason: '' });
+  const emptyConcessionForm = { student_id: '', concession_percent: '', reason: '', category_id: '' };
+  const [concessionForm, setConcessionForm] = useState(emptyConcessionForm);
+  const [concessionCategories, setConcessionCategories] = useState(null);   // enabled categories, loaded from the API
+  const [concessionTried, setConcessionTried] = useState(false);            // show validation only after a submit attempt
+  const [concessionStudentSearch, setConcessionStudentSearch] = useState('');
   const [applyingConcession, setApplyingConcession] = useState(false);
 
   // Reminders
@@ -424,7 +430,11 @@ const FeesPage = () => {
 
   // ── Payment helpers ───────────────────────────────────────────────────────
 
-  const paySelected = async () => {
+  // printAfter=true is the "Collect & Print" button: the payment is saved FIRST, and only then is the
+  // receipt opened in a new tab for printing. Plain "Collect" never opens anything by itself.
+  const payInFlight = useRef(false);
+  const paySelected = async (printAfter = false) => {
+    if (payInFlight.current) return;   // ignore a second click / Enter while the first payment is being saved
     if (!payLedgerIds.length) { toast.error('Select at least one entry to pay'); return; }
     const isoPaymentDate = payForm.payment_date ? ddmmyyyyToIso(payForm.payment_date) : '';
     if (payForm.payment_date && !isoPaymentDate) {
@@ -435,6 +445,7 @@ const FeesPage = () => {
       toast.error('Payment date cannot be in the future');
       return;
     }
+    payInFlight.current = true;
     setProcessingPayment(true);
     try {
       const payload = {
@@ -470,7 +481,7 @@ const FeesPage = () => {
       setPayLedgerIds([]);
       // Clear the partial/split inputs so the next collection starts blank
       // (pay-in-full) instead of carrying over this payment's amount.
-      setPayForm(f => ({ ...f, partial_amount: '', split_cash: '', split_online: '' }));
+      setPayForm(freshPayForm());
       // Bust the fee cache so the collect table re-sorts from fresh server data,
       // not from the stale cached order.
       invalidatePrefix('fees:');
@@ -487,13 +498,17 @@ const FeesPage = () => {
       const lr = await api.get(`/fees/ledger/${selectedStudentId}`);
       setStudentLedger(lr.data);
       fetchAdminData();
-      openReceiptPreview(res.data.payment?.payment_id, res.data.receipt_number);
+      openReceiptPreview(res.data.payment?.payment_id, res.data.receipt_number, undefined, printAfter === true);
     } catch (e) {
       toast.error(e.response?.data?.detail || 'Payment failed');
-    } finally { setProcessingPayment(false); }
+    } finally { payInFlight.current = false; setProcessingPayment(false); }
   };
 
-  const payAdmissionFees = async () => {
+  // printAfter=true is "Collect & Print": the payment is saved first, then the receipt opens in a new tab.
+  const admissionPayInFlight = useRef(false);
+  const payAdmissionFees = async (printAfter = false) => {
+    if (admissionPayInFlight.current) return;   // ignore a second click while the first payment is being saved
+    admissionPayInFlight.current = true;
     setProcessingAdmissionPay(true);
     try {
       const admPayload = {
@@ -523,10 +538,10 @@ const FeesPage = () => {
       const lr = await api.get(`/fees/ledger/${selectedStudentId}`);
       setStudentLedger(lr.data);
       fetchAdminData();
-      openReceiptPreview(res.data.payment?.payment_id || res.data.payment_id, res.data.receipt_number);
+      openReceiptPreview(res.data.payment?.payment_id || res.data.payment_id, res.data.receipt_number, undefined, printAfter === true);
     } catch (e) {
       toast.error(e.response?.data?.detail || 'Admission payment failed');
-    } finally { setProcessingAdmissionPay(false); }
+    } finally { admissionPayInFlight.current = false; setProcessingAdmissionPay(false); }
   };
 
   // `ledgerId` scopes the receipt to a single fee row so the PDF shows exactly
@@ -562,13 +577,15 @@ const FeesPage = () => {
 
   // Fetch the receipt PDF and surface it in an inline preview modal —
   // called right after Collect Fee / Admission Payment succeed.
-  const openReceiptPreview = async (paymentId, receiptNumber, ledgerId) => {
+  const openReceiptPreview = async (paymentId, receiptNumber, ledgerId, openTab = false) => {
     if (!paymentId) return;
     try {
       const qs = ledgerId ? `?ledger_id=${encodeURIComponent(ledgerId)}` : '';
       const res = await api.get(`/fees/receipt/${paymentId}/pdf${qs}`, { responseType: 'blob' });
       const url = URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
       setReceiptPreview({ url, paymentId, receiptNumber, ledgerId });
+      // Right after a payment: open the receipt in a new tab so it can be printed immediately.
+      if (openTab && !openReceiptTab(url)) toast.info(RECEIPT_TAB_BLOCKED_MSG);
     } catch {
       toast.error('Receipt generated but preview failed — use the Download button in History.');
     }
@@ -591,21 +608,41 @@ const FeesPage = () => {
     setPayLedgerIds([]);
   }, [isAdmin, fetchAdminData]);
 
+  // Only enabled categories are offered; reload them each time the dialog opens so a category disabled in Fee Config
+  // disappears straight away.
+  useEffect(() => {
+    if (!showConcessionDialog) return;
+    setConcessionTried(false);
+    setConcessionCategories(null);
+    api.get('/fees/discount-categories')
+      .then((res) => setConcessionCategories(Array.isArray(res.data) ? res.data : []))
+      .catch(() => setConcessionCategories([]));
+  }, [showConcessionDialog]);
+
   const applyConcession = async () => {
-    if (!concessionForm.student_id || !concessionForm.concession_percent) {
-      toast.error('Select a student and enter concession %');
+    setConcessionTried(true);
+    if (!concessionForm.student_id) { toast.error('Select a student'); return; }
+    const pct = parseFloat(concessionForm.concession_percent);
+    if (!(pct > 0 && pct <= 100)) { toast.error('Enter a concession between 0 and 100%'); return; }
+    if (!concessionForm.category_id) { toast.error('Choose a discount category'); return; }
+    if (!(concessionCategories || []).some((c) => c.category_id === concessionForm.category_id)) {
+      toast.error('That discount category is no longer available. Choose another.');
+      setConcessionForm((f) => ({ ...f, category_id: '' }));
       return;
     }
     setApplyingConcession(true);
     try {
       const res = await api.post('/fees/concession', {
         student_id: concessionForm.student_id,
-        concession_percent: parseFloat(concessionForm.concession_percent),
+        concession_percent: pct,
         reason: concessionForm.reason || 'Scholarship/Concession',
+        category_id: concessionForm.category_id,
       });
       toast.success(res.data.message);
       setShowConcessionDialog(false);
-      setConcessionForm({ student_id: '', concession_percent: '', reason: '' });
+      setConcessionForm(emptyConcessionForm);
+      setConcessionStudentSearch('');
+      invalidatePrefix('fees:');
       fetchAdminData();
     } catch (e) {
       toast.error(e.response?.data?.detail || 'Failed to apply concession');
@@ -835,7 +872,7 @@ const FeesPage = () => {
             <p className="text-xs text-muted-foreground mt-0.5">
               {isParent || isStudent
                 ? 'View and pay fees — due dates, receipts, and history'
-                : 'Component-based fee structure · Ledger · Due chart · Concessions'}
+                : 'Component-based fee structure · Ledger · Due chart'}
             </p>
           </div>
         </div>
@@ -885,6 +922,7 @@ const FeesPage = () => {
             </TabsTrigger>
           )}
         </TabsList>
+
 
         {/* ════════════ FEE CONFIG TAB ════════════ */}
         <TabsContent value="config">
@@ -944,7 +982,7 @@ const FeesPage = () => {
                         ))}
                         <TableCell className="text-sm">
                           {cfg.late_fee_enabled && cfg.late_fee > 0 ? (
-                            <span className="text-red-600">{fmt(cfg.late_fee)}/mo</span>
+                            <span className="text-red-600">{fmt(cfg.late_fee)}/day</span>
                           ) : <span className="text-[#CCC]">Off</span>}
                         </TableCell>
                         <TableCell>
@@ -1169,7 +1207,7 @@ const FeesPage = () => {
                   studentId={selectedStudentId}
                   payLedgerIds={payLedgerIds}
                   setPayLedgerIds={setPayLedgerIds}
-                  onPaySelected={() => { setPayForm(f => ({ ...f, partial_amount: '', split_cash: '', split_online: '' })); setShowPayDialog(true); }}
+                  onPaySelected={() => { setPayForm(freshPayForm()); setShowPayDialog(true); }}
                   onPayAdmission={() => setShowAdmissionPayDialog(true)}
                   onDownloadReceipt={openReceiptPreview}
                   onDownloadEntryReceipt={previewEntryReceipt}
@@ -1394,7 +1432,7 @@ const FeesPage = () => {
         {/* ════════════ REPORTS (Collection / Due) ════════════ */}
         {isAdmin && (
           <TabsContent value="reports">
-            <FeesReports />
+            <FeesReports groups={['fee']} />
           </TabsContent>
         )}
 
@@ -1531,7 +1569,7 @@ const FeesPage = () => {
                 studentId={selectedStudentId}
                 payLedgerIds={payLedgerIds}
                 setPayLedgerIds={setPayLedgerIds}
-                onPaySelected={() => setShowPayDialog(true)}
+                onPaySelected={() => { setPayForm(freshPayForm()); setShowPayDialog(true); }}
                 onPayAdmission={() => setShowAdmissionPayDialog(true)}
                 onDownloadReceipt={openReceiptPreview}
                 onDownloadEntryReceipt={previewEntryReceipt}
@@ -1610,7 +1648,8 @@ const FeesPage = () => {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    {ACADEMIC_YEARS.map(y => <SelectItem key={y} value={y}>{y}</SelectItem>)}
+                    {/* only academic sessions that exist (Manage Academic Sessions); never invented years */}
+                    {(availableSessions && availableSessions.length ? availableSessions : [selectedYear]).map(y => <SelectItem key={y} value={y}>{y}</SelectItem>)}
                   </SelectContent>
                 </Select>
               </div>
@@ -1631,6 +1670,8 @@ const FeesPage = () => {
                         min={0}
                         className="h-8 text-sm"
                         value={configForm[comp.key] ?? 0}
+                        disabled={comp.key === 'late_fee' && isAccountantOnly}
+                        title={comp.key === 'late_fee' ? (isAccountantOnly ? 'Only an admin can set the fine' : comp.tip) : undefined}
                         onChange={e => setConfigForm(f => ({ ...f, [comp.key]: parseFloat(e.target.value) || 0 }))}
                       />
                       <span className={`text-[9px] px-1.5 py-0.5 rounded border font-bold ${TYPE_COLORS[comp.type]}`}>
@@ -1757,7 +1798,7 @@ const FeesPage = () => {
       {/* Pay Fee Dialog */}
       <Dialog open={showPayDialog} onOpenChange={(open) => {
         setShowPayDialog(open);
-        if (!open) setPayForm(f => ({ ...f, partial_amount: '', split_cash: '', split_online: '' }));
+        if (!open) setPayForm(freshPayForm());
       }}>
         <DialogContent className="max-w-md">
           <DialogHeader>
@@ -1767,6 +1808,29 @@ const FeesPage = () => {
             </DialogDescription>
           </DialogHeader>
           <div className="py-3 space-y-3">
+            {/* Selected fee head (single-fee collection): what is being paid and what is still due */}
+            {payLedgerIds.length === 1 && (() => {
+              const all = [
+                ...(studentLedger?.ledger?.one_time || []),
+                ...(studentLedger?.ledger?.yearly || []),
+                ...(studentLedger?.ledger?.monthly || []),
+              ];
+              const e = all.find(x => x.ledger_id === payLedgerIds[0]);
+              if (!e) return null;
+              const due = Number(e.remaining_balance > 0 ? e.remaining_balance : (e.net_amount - (e.amount_paid || 0)));
+              return (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm" data-testid="pay-fee-summary">
+                  <p className="font-bold text-slate-900">{(e.description || '').replace(' (seeded due)', '')}</p>
+                  <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
+                    <span className="text-slate-500">Total fee</span><span className="text-right font-medium">{fmt(e.gross_amount)}</span>
+                    <span className="text-slate-500">Discount</span><span className="text-right font-medium text-green-700">{e.concession_amount > 0 ? `-${fmt(e.concession_amount)}` : '—'}</span>
+                    <span className="text-slate-500">Fine</span><span className="text-right font-medium text-red-600">{e.late_fee_applied > 0 ? `+${fmt(e.late_fee_applied)}` : '—'}</span>
+                    {e.amount_paid > 0 && (<><span className="text-slate-500">Already paid</span><span className="text-right font-medium">{fmt(e.amount_paid)}</span></>)}
+                    <span className="font-bold text-slate-900 border-t pt-1">Balance due</span><span className="text-right font-bold border-t pt-1">{fmt(due)}</span>
+                  </div>
+                </div>
+              );
+            })()}
             {isAccountantOnly ? (
               <p className="text-[11px] text-slate-500">Payment date: today. Back-dated entries are not permitted for your role.</p>
             ) : (
@@ -1871,7 +1935,7 @@ const FeesPage = () => {
             )}
             {payForm.method !== 'pos_terminal' && (
               <div>
-                <Label className="text-xs font-bold uppercase tracking-wider">Remarks</Label>
+                <Label className="text-xs font-bold uppercase tracking-wider">Note</Label>
                 <Input
                   className="mt-1 h-9 text-sm"
                   value={payForm.remarks}
@@ -1892,14 +1956,26 @@ const FeesPage = () => {
                 Send to POS
               </Button>
             ) : (
-              <Button
-                onClick={paySelected}
-                disabled={processingPayment}
-                className="bg-slate-900 hover:bg-slate-800 text-white"
-              >
-                {processingPayment ? <Loader2 className="h-3 w-3 mr-2 animate-spin" /> : <CreditCard className="h-3 w-3 mr-2" />}
-                Collect Payment
-              </Button>
+              <>
+                <Button
+                  onClick={() => paySelected(false)}
+                  disabled={processingPayment}
+                  className="bg-slate-900 hover:bg-slate-800 text-white"
+                  data-testid="collect-btn"
+                >
+                  {processingPayment ? <Loader2 className="h-3 w-3 mr-2 animate-spin" /> : <CreditCard className="h-3 w-3 mr-2" />}
+                  Collect Payment
+                </Button>
+                <Button
+                  onClick={() => paySelected(true)}
+                  disabled={processingPayment}
+                  className="bg-orange-500 hover:bg-orange-600 text-white"
+                  data-testid="collect-print-btn"
+                >
+                  {processingPayment ? <Loader2 className="h-3 w-3 mr-2 animate-spin" /> : <Printer className="h-3 w-3 mr-2" />}
+                  Collect &amp; Print
+                </Button>
+              </>
             )}
           </DialogFooter>
         </DialogContent>
@@ -2025,7 +2101,7 @@ const FeesPage = () => {
 
       {/* Admission Fee Payment Dialog */}
       <Dialog open={showAdmissionPayDialog} onOpenChange={setShowAdmissionPayDialog}>
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle>Collect Admission Fees</DialogTitle>
             <DialogDescription>
@@ -2080,25 +2156,128 @@ const FeesPage = () => {
               <div className="bg-slate-50 rounded-xl p-3 text-sm">
                 <p className="text-xs text-slate-500 uppercase tracking-wider font-bold mb-1">Admission Time Fee</p>
                 <p className="text-xl font-bold text-slate-900">
-                  {fmt(
-                    [...(studentLedger.ledger?.one_time || []), ...(studentLedger.ledger?.yearly || [])]
-                      .filter(e => e.status === 'pending')
-                      .reduce((s, e) => s + e.net_amount, 0)
-                  )}
+                  {fmt((() => {
+                    // Same set the server collects: pending one-time + yearly, plus the first month's Tuition and E-Learning.
+                    const pend = (l) => (l || []).filter(e => e.status === 'pending');
+                    const monthly = pend(studentLedger.ledger?.monthly).filter(e => e.fee_component === 'tuition' || e.fee_component === 'e_learning');
+                    const firstMonth = monthly.map(e => e.month).filter(Boolean).sort()[0];
+                    return [...pend(studentLedger.ledger?.one_time), ...pend(studentLedger.ledger?.yearly), ...monthly.filter(e => e.month === firstMonth)]
+                      .reduce((s, e) => s + e.net_amount, 0);
+                  })())}
                 </p>
                 <p className="text-xs text-slate-500 mt-1">Includes registration, admission, caution deposit, yearly fees + 1st month tuition</p>
               </div>
             )}
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setShowAdmissionPayDialog(false)}>Cancel</Button>
+            <Button variant="outline" className="whitespace-nowrap" onClick={() => setShowAdmissionPayDialog(false)}>Cancel</Button>
             <Button
-              onClick={payAdmissionFees}
+              onClick={() => payAdmissionFees(false)}
               disabled={processingAdmissionPay}
-              className="bg-slate-900 hover:bg-slate-800 text-white"
+              className="bg-slate-900 hover:bg-slate-800 text-white whitespace-nowrap"
             >
               {processingAdmissionPay ? <Loader2 className="h-3 w-3 mr-2 animate-spin" /> : <CreditCard className="h-3 w-3 mr-2" />}
               Collect Admission Fee
+            </Button>
+            <Button
+              onClick={() => payAdmissionFees(true)}
+              disabled={processingAdmissionPay}
+              className="bg-orange-500 hover:bg-orange-600 text-white whitespace-nowrap"
+              data-testid="admission-collect-print-btn"
+            >
+              {processingAdmissionPay ? <Loader2 className="h-3 w-3 mr-2 animate-spin" /> : <Printer className="h-3 w-3 mr-2" />}
+              Collect &amp; Print
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Concession Dialog */}
+      <Dialog open={showConcessionDialog} onOpenChange={(open) => { setShowConcessionDialog(open); if (!open) { setConcessionForm(emptyConcessionForm); setConcessionStudentSearch(''); } }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Apply Fee Concession</DialogTitle>
+            <DialogDescription>Apply a scholarship or concession to the student's pending fee entries.</DialogDescription>
+          </DialogHeader>
+          <div className="py-3 space-y-3">
+            <div>
+              <Label className="text-xs font-bold uppercase tracking-wider">Student</Label>
+              <Input
+                className="mt-1 h-9 text-sm"
+                placeholder="Search by name or admission number"
+                value={concessionStudentSearch}
+                onChange={(e) => setConcessionStudentSearch(e.target.value)}
+                data-testid="concession-student-search"
+              />
+              <Select value={concessionForm.student_id} onValueChange={v => setConcessionForm(f => ({ ...f, student_id: v }))}>
+                <SelectTrigger className="mt-2 h-9" data-testid="concession-student">
+                  <SelectValue placeholder="Choose a student" />
+                </SelectTrigger>
+                <SelectContent>
+                  {students
+                    .filter((s) => {
+                      const q = concessionStudentSearch.trim().toLowerCase();
+                      return !q || `${s.first_name} ${s.last_name} ${s.admission_number || ''}`.toLowerCase().includes(q);
+                    })
+                    .map(s => (
+                      <SelectItem key={s.student_id} value={s.student_id}>
+                        {s.first_name} {s.last_name} — {s.class_name}{s.section ? ` (${s.section})` : ''}{s.admission_number ? ` · ${s.admission_number}` : ''}
+                      </SelectItem>
+                    ))}
+                </SelectContent>
+              </Select>
+              {concessionTried && !concessionForm.student_id && <p className="text-[11px] text-red-600 mt-1">Select a student.</p>}
+            </div>
+            <div>
+              <Label className="text-xs font-bold uppercase tracking-wider">Discount Category <span className="text-red-500">*</span></Label>
+              <Select value={concessionForm.category_id} onValueChange={v => setConcessionForm(f => ({ ...f, category_id: v }))}>
+                <SelectTrigger className="mt-1 h-9" data-testid="concession-category">
+                  <SelectValue placeholder={concessionCategories === null ? 'Loading categories…' : 'Choose a category'} />
+                </SelectTrigger>
+                <SelectContent>
+                  {(concessionCategories || []).map(c => (
+                    <SelectItem key={c.category_id} value={c.category_id}>{c.name}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              {concessionCategories !== null && concessionCategories.length === 0 && (
+                <p className="text-[11px] text-amber-700 mt-1">No discount categories are enabled. Enable one in Fee Config first.</p>
+              )}
+              {concessionTried && !concessionForm.category_id && concessionCategories?.length > 0 && (
+                <p className="text-[11px] text-red-600 mt-1" data-testid="concession-category-error">Choose a discount category.</p>
+              )}
+            </div>
+            <div>
+              <Label className="text-xs font-bold uppercase tracking-wider">Concession % (0–100)</Label>
+              <Input
+                type="number" min={0} max={100}
+                className="mt-1 h-9 text-sm"
+                value={concessionForm.concession_percent}
+                onChange={e => setConcessionForm(f => ({ ...f, concession_percent: e.target.value }))}
+                data-testid="concession-percent"
+              />
+            </div>
+            <div>
+              <Label className="text-xs font-bold uppercase tracking-wider">Reason</Label>
+              <Input
+                className="mt-1 h-9 text-sm"
+                value={concessionForm.reason}
+                onChange={e => setConcessionForm(f => ({ ...f, reason: e.target.value }))}
+                placeholder="e.g. RTE, Scholarship, Staff ward"
+                data-testid="concession-reason"
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setShowConcessionDialog(false)}>Cancel</Button>
+            <Button
+              onClick={applyConcession}
+              disabled={applyingConcession}
+              className="bg-slate-900 hover:bg-slate-800 text-white whitespace-nowrap"
+              data-testid="concession-submit"
+            >
+              {applyingConcession ? <Loader2 className="h-3 w-3 mr-2 animate-spin" /> : null}
+              Apply Concession
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -2232,6 +2411,26 @@ const LedgerView = ({
   onPaySelected, onPayAdmission, onDownloadReceipt, onDownloadEntryReceipt, onRazorpaySuccess, readOnly = false
 }) => {
   const [expandedSections, setExpandedSections] = useState({ one_time: true, yearly: true, monthly: true });
+  const { user: authUser } = useAuth();
+  const canWaive = authUser?.role === 'admin' && !readOnly;
+  const [waiveEntry, setWaiveEntry] = useState(null);
+  const [waiveAmount, setWaiveAmount] = useState('');
+  const [waiveReason, setWaiveReason] = useState('');
+  const [waiving, setWaiving] = useState(false);
+  const openWaive = (entry) => { setWaiveEntry(entry); setWaiveAmount(String(entry.late_fee_applied)); setWaiveReason(''); };
+  const submitWaive = async () => {
+    const amt = parseFloat(waiveAmount);
+    if (!(amt > 0) || amt > waiveEntry.late_fee_applied) { toast.error(`Enter an amount up to ${waiveEntry.late_fee_applied}.`); return; }
+    if (!waiveReason.trim()) { toast.error('Enter a reason for waiving the fine.'); return; }
+    setWaiving(true);
+    try {
+      const res = await api.post('/fees/fine/waive', { ledger_id: waiveEntry.ledger_id, amount: amt, reason: waiveReason.trim() });
+      toast.success(res.data.message);
+      setWaiveEntry(null);
+      if (onRazorpaySuccess) await onRazorpaySuccess();
+    } catch (e) { toast.error(e.response?.data?.detail || 'Could not waive the fine'); }
+    finally { setWaiving(false); }
+  };
 
   const toggleSection = (sec) => setExpandedSections(s => ({ ...s, [sec]: !s[sec] }));
 
@@ -2257,6 +2456,10 @@ const LedgerView = ({
   const selectAll     = () => setPayLedgerIds(payableEntries.map(e => e.ledger_id));
   const selectOverdue = () => setPayLedgerIds(overdueEntries.map(e => e.ledger_id));
   const clearAll      = () => setPayLedgerIds([]);
+  const canTick = isAdmin && !readOnly;
+  const isPayable = (e) => ['pending', 'overdue', 'partially_paid'].includes(e.status);
+  const toggleMany = (ids, on) =>
+    setPayLedgerIds(prev => on ? Array.from(new Set([...prev, ...ids])) : prev.filter(x => !ids.includes(x)));
 
   const selectedTotal = allEntries
     .filter(e => payLedgerIds.includes(e.ledger_id))
@@ -2264,6 +2467,30 @@ const LedgerView = ({
 
   return (
     <div className="space-y-4">
+      <Dialog open={!!waiveEntry} onOpenChange={(open) => { if (!open) setWaiveEntry(null); }}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Waive Fine</DialogTitle>
+            <DialogDescription>
+              {waiveEntry ? `${(waiveEntry.description || '').replace(' (seeded due)', '')} has a fine of ${fmt(waiveEntry.late_fee_applied)}.` : ''}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-2">
+            <div>
+              <Label className="text-xs font-bold uppercase tracking-wider">Amount to waive (Rs.)</Label>
+              <Input type="number" className="mt-1 h-9 text-sm" value={waiveAmount} onChange={(e) => setWaiveAmount(e.target.value)} data-testid="waive-amount" />
+            </div>
+            <div>
+              <Label className="text-xs font-bold uppercase tracking-wider">Reason <span className="text-red-500">*</span></Label>
+              <Input className="mt-1 h-9 text-sm" value={waiveReason} onChange={(e) => setWaiveReason(e.target.value)} data-testid="waive-reason" />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setWaiveEntry(null)}>Cancel</Button>
+            <Button className="bg-slate-900 hover:bg-slate-800 text-white" disabled={waiving} onClick={submitWaive} data-testid="waive-submit">Waive fine</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       {/* Student header card */}
       <Card className="rounded-2xl border-slate-200">
         <CardContent className="pt-4">
@@ -2438,6 +2665,19 @@ const LedgerView = ({
               <Table>
                 <TableHeader>
                   <TableRow className="bg-white border-b border-slate-100">
+                    {canTick && (() => {
+                      const ids = entries.filter(isPayable).map(e => e.ledger_id);
+                      const all = ids.length > 0 && ids.every(id => payLedgerIds.includes(id));
+                      return (
+                        <TableHead className="w-8">
+                          {ids.length > 0 && (
+                            <input type="checkbox" checked={all} onChange={() => toggleMany(ids, !all)}
+                              className="rounded cursor-pointer" title="Select all unpaid fees in this group"
+                              aria-label={`Select all unpaid ${sec.label}`} data-testid={`select-all-${sec.key}`} />
+                          )}
+                        </TableHead>
+                      );
+                    })()}
                     <TableHead className="text-[10px] uppercase tracking-wider font-bold text-slate-500">Description</TableHead>
                     <TableHead className="text-[10px] uppercase tracking-wider font-bold text-slate-500">Gross</TableHead>
                     <TableHead className="text-[10px] uppercase tracking-wider font-bold text-slate-500">Discount</TableHead>
@@ -2454,6 +2694,16 @@ const LedgerView = ({
                       key={entry.ledger_id}
                       className={`hover:bg-slate-50 ${entry.status === 'overdue' ? 'bg-red-50/40 border-l-2 border-red-400' : ''}`}
                     >
+                      {canTick && (
+                        <TableCell className="w-8">
+                          {isPayable(entry) && (
+                            <input type="checkbox" checked={payLedgerIds.includes(entry.ledger_id)}
+                              onChange={() => toggleLedgerId(entry.ledger_id)} className="rounded cursor-pointer"
+                              aria-label={`Select ${(entry.description || '').replace(' (seeded due)', '')}`}
+                              data-testid={`fee-check-${entry.ledger_id}`} />
+                          )}
+                        </TableCell>
+                      )}
                       <TableCell className="text-sm font-medium">
                         {(entry.description || '').replace(' (seeded due)', '')}
                       </TableCell>
@@ -2470,6 +2720,13 @@ const LedgerView = ({
                       </TableCell>
                       <TableCell className="text-sm text-red-600">
                         {entry.late_fee_applied > 0 ? `+${fmt(entry.late_fee_applied)}` : '—'}
+                        {entry.fine_waived > 0 && (
+                          <span className="block text-[10px] font-normal text-green-700 leading-tight">Waived {fmt(entry.fine_waived)}</span>
+                        )}
+                        {canWaive && entry.late_fee_applied > 0 && entry.status !== 'paid' && (
+                          <button type="button" className="block text-[10px] font-semibold text-slate-500 hover:text-slate-900 underline"
+                            onClick={() => openWaive(entry)} data-testid={`waive-fine-${entry.ledger_id}`}>Waive</button>
+                        )}
                       </TableCell>
                       <TableCell className="font-bold text-sm">
                         {fmt(entry.net_amount)}

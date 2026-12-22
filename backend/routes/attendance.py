@@ -521,6 +521,17 @@ async def get_holidays(request: Request, year: Optional[str] = None):
     return holidays
 
 
+async def _recalculate_fines_after_holiday_change(user):
+    """Sundays and holidays are not fine days, so a holiday added (or removed) later changes unpaid daily fines."""
+    try:
+        from fine_engine import accrue_fines
+        n = await accrue_fines()
+        if n:
+            await create_audit_log("fine_recalculation", "holidays", "recalculate", {"entries_updated": n}, user)
+    except Exception as exc:   # never block the holiday change itself
+        logging.getLogger("shemford.fine").warning("fine recalculation after holiday change failed: %s", exc)
+
+
 @router.post("/holidays")
 async def create_holiday(request: Request):
     user = await require_roles(UserRole.ADMIN)(request)
@@ -543,6 +554,7 @@ async def create_holiday(request: Request):
     hol_dict = holiday.model_dump()
     hol_dict["created_at"] = hol_dict["created_at"].isoformat()
     await db.holidays.insert_one(hol_dict)
+    await _recalculate_fines_after_holiday_change(user)
 
     return {"message": f"Holiday '{name}' added on {date}", "holiday_id": holiday.holiday_id}
 
@@ -565,6 +577,7 @@ async def delete_holiday(holiday_id: str, request: Request):
         "name": holiday.get("name", ""),
         "date": holiday.get("date", ""),
     }, user)
+    await _recalculate_fines_after_holiday_change(user)
     return {"message": "Holiday removed"}
 
 

@@ -153,6 +153,79 @@ _LOGIN_MAX_ATTEMPTS = 5
 _LOGIN_LOCKOUT_MINUTES = 15
 
 
+async def _complete_login(user: dict, platform: Optional[str], rl_key: Optional[str] = None) -> dict:
+    """Everything that happens once a user has proven who they are (by password or by OTP): reject deactivated /
+    deletion-pending accounts, enforce the app-only restriction for students, stamp last_login and issue the access
+    and refresh tokens. Shared by /auth/login and the OTP login so both apply exactly the same rules."""
+    if not user.get("is_active", True):
+        # Check if this is a deletion-pending account so the frontend can show the revoke option
+        del_req = await db.account_deletion_requests.find_one(
+            {"user_id": user["user_id"], "status": {"$in": ["pending", "revoke_pending", "approved"]}},
+            {"_id": 0, "request_id": 1, "status": 1, "expires_at": 1, "final_deletion_at": 1},
+            sort=[("requested_at", -1)],
+        )
+        if del_req:
+            import json as _json
+            # Choose the relevant expiry window for display
+            expires = (del_req.get("final_deletion_at") if del_req["status"] == "approved"
+                       else del_req.get("expires_at"))
+            raise HTTPException(status_code=403, detail=_json.dumps({
+                "code": "DELETION_PENDING",
+                "request_id": del_req["request_id"],
+                "request_status": del_req["status"],
+                "expires_at": expires,
+            }))
+        raise HTTPException(status_code=403, detail="Account is deactivated")
+
+    # Block web login for students whose admin has restricted them to app-only.
+    # A student has one record per academic session, so we must not rely on which
+    # record find_one happens to return — look for ANY of this user's student
+    # records that has web login turned off (matches login by email OR Student ID).
+    if platform == "web" and user.get("role") == "student":
+        # Match the UI, which treats anything that is not exactly True as
+        # unchecked/app-only. Testing for False alone missed every student whose
+        # record predates the flag, so the restriction never actually applied.
+        disabled = await db.students.find_one(
+            {"user_id": user["user_id"], "web_login_enabled": {"$ne": True}},
+            {"_id": 0, "student_id": 1},
+        )
+        if disabled:
+            raise HTTPException(
+                status_code=403,
+                detail="APP_ONLY_LOGIN"
+            )
+
+    # Successful login — clear the failure counter so the account is not
+    # left locked after a legitimate user recovers their password.
+    if rl_key:
+        await db.reset_attempts.delete_one({"email": rl_key})
+
+    # Update last_login (#28)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    await db.users.update_one({"user_id": user["user_id"]}, {"$set": {"last_login": now_iso}})
+    user["last_login"] = now_iso
+
+    token = create_jwt_token(user["user_id"], user["role"])
+    refresh_token = await create_refresh_token_db(user["user_id"], user["role"])
+
+    if isinstance(user.get("created_at"), str):
+        user["created_at"] = datetime.fromisoformat(user["created_at"])
+
+    # Ship the active academic session with the login response so the frontend
+    # can scope its very first data fetches (X-Academic-Year) immediately,
+    # instead of blocking them on a follow-up /settings/session round trip.
+    active_sess = await db.sessions.find_one(
+        {"is_active": True}, {"_id": 0, "session_name": 1}
+    )
+
+    return {
+        "token": token,
+        "refresh_token": refresh_token,
+        "user": UserResponse(**user).model_dump(),
+        "active_session": active_sess.get("session_name") if active_sess else None,
+    }
+
+
 @router.post("/auth/login")
 async def login_user(credentials: UserLogin):
     # Normalise email: trim whitespace, lowercase so that typing variations
@@ -208,72 +281,13 @@ async def login_user(credentials: UserLogin):
         )
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
-    if not user.get("is_active", True):
-        # Check if this is a deletion-pending account so the frontend can show the revoke option
-        del_req = await db.account_deletion_requests.find_one(
-            {"user_id": user["user_id"], "status": {"$in": ["pending", "revoke_pending", "approved"]}},
-            {"_id": 0, "request_id": 1, "status": 1, "expires_at": 1, "final_deletion_at": 1},
-            sort=[("requested_at", -1)],
-        )
-        if del_req:
-            import json as _json
-            # Choose the relevant expiry window for display
-            expires = (del_req.get("final_deletion_at") if del_req["status"] == "approved"
-                       else del_req.get("expires_at"))
-            raise HTTPException(status_code=403, detail=_json.dumps({
-                "code": "DELETION_PENDING",
-                "request_id": del_req["request_id"],
-                "request_status": del_req["status"],
-                "expires_at": expires,
-            }))
-        raise HTTPException(status_code=403, detail="Account is deactivated")
+    # Students sign in with an OTP once it replaces their password (PASSWORD_LOGIN_ENABLED=false, honoured only while an
+    # SMS provider is configured). Every other role keeps its password login untouched.
+    from sms_sender import password_login_enabled
+    if user.get("role") == "student" and not password_login_enabled():
+        raise HTTPException(status_code=403, detail="Students sign in with an OTP sent to the registered mobile number. Use 'Login with OTP'.")
 
-    # Block web login for students whose admin has restricted them to app-only.
-    # A student has one record per academic session, so we must not rely on which
-    # record find_one happens to return — look for ANY of this user's student
-    # records that has web login turned off (matches login by email OR Student ID).
-    if credentials.platform == "web" and user.get("role") == "student":
-        # Match the UI, which treats anything that is not exactly True as
-        # unchecked/app-only. Testing for False alone missed every student whose
-        # record predates the flag, so the restriction never actually applied.
-        disabled = await db.students.find_one(
-            {"user_id": user["user_id"], "web_login_enabled": {"$ne": True}},
-            {"_id": 0, "student_id": 1},
-        )
-        if disabled:
-            raise HTTPException(
-                status_code=403,
-                detail="APP_ONLY_LOGIN"
-            )
-
-    # Successful login — clear the failure counter so the account is not
-    # left locked after a legitimate user recovers their password.
-    await db.reset_attempts.delete_one({"email": rl_key})
-
-    # Update last_login (#28)
-    now_iso = datetime.now(timezone.utc).isoformat()
-    await db.users.update_one({"user_id": user["user_id"]}, {"$set": {"last_login": now_iso}})
-    user["last_login"] = now_iso
-
-    token = create_jwt_token(user["user_id"], user["role"])
-    refresh_token = await create_refresh_token_db(user["user_id"], user["role"])
-
-    if isinstance(user.get("created_at"), str):
-        user["created_at"] = datetime.fromisoformat(user["created_at"])
-
-    # Ship the active academic session with the login response so the frontend
-    # can scope its very first data fetches (X-Academic-Year) immediately,
-    # instead of blocking them on a follow-up /settings/session round trip.
-    active_sess = await db.sessions.find_one(
-        {"is_active": True}, {"_id": 0, "session_name": 1}
-    )
-
-    return {
-        "token": token,
-        "refresh_token": refresh_token,
-        "user": UserResponse(**user).model_dump(),
-        "active_session": active_sess.get("session_name") if active_sess else None,
-    }
+    return await _complete_login(user, credentials.platform, rl_key)
 
 
 @router.post("/auth/session")
@@ -919,3 +933,6 @@ async def search_users(request: Request, q: Optional[str] = None, role: Optional
                 })
 
     return results[:50]
+
+
+from routes import otp_auth  # noqa: E402,F401  (registers the OTP login routes on this router)

@@ -130,8 +130,27 @@ async def _backfill_streams():
     return n
 
 
+async def _require_session_exists(academic_year: str):
+    """An upgrade moves the student into an academic session, so that session must have been created first."""
+    if not await db.sessions.find_one({"session_name": academic_year}, {"_id": 1}):
+        raise HTTPException(
+            status_code=400,
+            detail=f"The academic session {academic_year} does not exist. Create it first (Manage Academic Sessions), then upgrade.")
+
+
+async def _first_fee_month(academic_year: str) -> str:
+    """Month (YYYY-MM) the new session's fees start from. For a session that has not started yet that is its start month,
+    so first-month fees fall due then (not today). A session already under way keeps today's month, as before."""
+    this_month = datetime.now().strftime("%Y-%m")
+    sess = await db.sessions.find_one({"session_name": academic_year}, {"_id": 0, "start_date": 1})
+    start = (sess or {}).get("start_date") or ""
+    start_month = start[:7] if len(start) >= 7 else ""
+    return start_month if start_month and start_month > this_month else this_month
+
+
 async def _validate_upgrade_target(student: dict, to_class: str, to_section: str, to_stream: Optional[str],
                                    academic_year: str, allow_capacity_override: bool):
+    await _require_session_exists(academic_year)
     """Shared validator used by both request-creation and approval — keeps the rules in one place."""
     cls = await db.class_structures.find_one({"name": to_class, "is_active": True}, {"_id": 0})
     if not cls:
@@ -201,6 +220,7 @@ async def request_upgrade(student_id: str, request: Request):
 
     if not to_class or not to_section:
         raise HTTPException(status_code=400, detail="to_class and to_section are required")
+    await _require_session_exists(academic_year)      # the target session must have been created first
 
     # For 11th/12th the section is the stream — store the normalized section.
     to_section = _stream_section(to_class, to_section, to_stream)
@@ -570,7 +590,7 @@ async def _perform_upgrade_approval(upg: dict, user: dict, *, auto: bool = False
 
     updated_student = await db.students.find_one({"student_id": upg["student_id"]}, {"_id": 0})
     today_str = datetime.now().strftime("%Y-%m-%d")
-    ledger_count = await create_admission_ledger(updated_student, cfg, upg["academic_year"], today_str[:7])
+    ledger_count = await create_admission_ledger(updated_student, cfg, upg["academic_year"], await _first_fee_month(upg["academic_year"]))
     await refresh_overdue_for_student(upg["student_id"])
 
     approved_at = datetime.now(timezone.utc).isoformat()

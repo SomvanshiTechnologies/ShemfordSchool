@@ -79,6 +79,17 @@ def _validate_session_name(name: str) -> str:
     return name
 
 
+def _status_vs_active(name: str, active: dict = None) -> str:
+    """Status of a session that is not active, judged against the active one: a later year is Upcoming, an earlier year
+    is Previous (archived). With no active session it falls back to the dates."""
+    try:
+        if active and active.get("session_name"):
+            return "archived" if int(name.split("-")[0]) < int(active["session_name"].split("-")[0]) else "upcoming"
+    except (ValueError, IndexError):
+        pass
+    return _derive_status(name, False)
+
+
 def _derive_status(name: str, is_active: bool, explicit: str = None) -> str:
     """active if flagged; else explicit override, else by date window."""
     if is_active:
@@ -101,7 +112,6 @@ async def _ensure_sessions_seeded():
     present in students/ledger + the previously-stored active session.
     """
     if await db.sessions.count_documents({}) > 0:
-        await _auto_advance_session()
         return
     found = set()
     for coll in (db.students, db.student_ledger):
@@ -136,15 +146,17 @@ async def _ensure_sessions_seeded():
         })
     if docs:
         await db.sessions.insert_many(docs)
-    await _auto_advance_session()
+    await _auto_advance_session(initial=True)
 
 
-async def _auto_advance_session():
+async def _auto_advance_session(initial: bool = False):
     """
-    Idempotent: if today is on or after April 1st and the computed academic year
-    differs from the active session, auto-create and activate the new session.
-    Called after every seed/read so the rollover happens without admin action.
+    First-time setup ONLY: when the sessions collection is being created for the first time, make the calendar's
+    academic year the active session. After that the active session never changes by itself: there is no automatic
+    April 1 switch. An admin changes it deliberately with "Activate" (POST /sessions/{id}/activate).
     """
+    if not initial:
+        return
     computed = _computed_session()
     active = await db.sessions.find_one({"is_active": True}, {"_id": 0, "session_name": 1, "session_id": 1})
     if active and active.get("session_name") == computed:
@@ -215,7 +227,7 @@ async def list_sessions(request: Request):
 
 @router.post("/sessions")
 async def create_session(request: Request):
-    """Admin: create a new academic session (inactive by default)."""
+    """Admin: create a new academic session. It never ends or changes the current active session."""
     admin = await require_roles(UserRole.ADMIN)(request)
     await _ensure_sessions_seeded()
     body = await request.json()
@@ -223,24 +235,31 @@ async def create_session(request: Request):
     if await db.sessions.find_one({"session_name": name}, {"_id": 0, "session_id": 1}):
         raise HTTPException(status_code=409, detail=f"Session {name} already exists")
     sy = int(name.split("-")[0])
-    # Block creating a FUTURE academic year while the current session is still
-    # running — the admin must end (archive) the active session first. Past /
-    # backfill years are always allowed.
-    active = await db.sessions.find_one({"is_active": True}, {"_id": 0, "session_name": 1})
-    if active:
-        active_start = int(active["session_name"].split("-")[0])
-        if sy > active_start:
-            raise HTTPException(
-                status_code=400,
-                detail=f"End the current session ({active['session_name']}) before creating {name}.",
-            )
+    # A new session (including a future year) can be created while the current one is still running. It is added as
+    # Upcoming (not active), so the current session keeps running until an admin explicitly activates the new one.
+
+    # If records already carry this academic year (for example students upgraded into it before the session existed),
+    # creating the session makes them visible. Tell the admin first and require an explicit confirmation.
+    existing = {
+        "students": await db.students.count_documents({"academic_year": name}),
+        "payments": await db.fee_payments.count_documents({"academic_year": name}),
+        "fee_entries": await db.student_ledger.count_documents({"academic_year": name}),
+    }
+    if any(existing.values()) and not body.get("confirm_existing_records"):
+        import json as _json
+        raise HTTPException(status_code=409, detail=_json.dumps({
+            "code": "SESSION_HAS_RECORDS", "session_name": name, "counts": existing,
+            "message": f"{name} already has {existing['students']} student record(s), {existing['payments']} payment(s) and "
+                       f"{existing['fee_entries']} fee entries (for example from Upgradation). Creating the session will make them visible. "
+                       "Nothing is copied, changed or deleted."}))
+    cur_active = await db.sessions.find_one({"is_active": True}, {"_id": 0, "session_name": 1})
     now_iso = _dt.now(_tz.utc).isoformat()
     doc = {
         "session_id": f"sess_{_uuid.uuid4().hex[:12]}",
         "session_name": name,
         "start_date": body.get("start_date") or f"{sy}-04-01",
         "end_date": body.get("end_date") or f"{sy + 1}-03-31",
-        "status": _derive_status(name, False, body.get("status")),
+        "status": body.get("status") if body.get("status") in ("archived", "upcoming") else _status_vs_active(name, cur_active),
         "is_active": False,
         "created_at": now_iso,
         "updated_at": now_iso,
@@ -248,7 +267,62 @@ async def create_session(request: Request):
     await db.sessions.insert_one(doc)
     await create_audit_log("session", doc["session_id"], "create", {"session_name": name}, admin)
     doc.pop("_id", None)
+
+    # Copy the fee structure from the chosen session (default: the active one). Never overwrites an existing configuration.
+    active = await db.sessions.find_one({"is_active": True}, {"_id": 0, "session_name": 1})
+    if "copy_fees_from" in body and not body.get("copy_fees_from"):
+        doc["fee_structure_copy"] = None                 # the admin switched the copy off
+    else:
+        source = body.get("copy_fees_from") or (active or {}).get("session_name")
+        doc["fee_structure_copy"] = await _copy_fee_structure(source, name, admin) if source and source != name else None
     return doc
+
+
+async def _copy_fee_structure(source: str, target: str, admin: dict) -> dict:
+    """Copy class-wise fee structures (including sibling discount amounts) from one session to another.
+
+    Only classes that have no active configuration in the target are copied, so nothing existing is overwritten. The daily
+    fine is institution-wide, so a copy takes the fine rate from the institution's current setting instead of carrying
+    the source session's own value, which keeps one rule everywhere."""
+    from routes.fees import _institution_fine
+    inst = await _institution_fine()
+    copied, skipped = 0, 0
+    async for cfg in db.fee_component_configs.find({"academic_year": source, "is_active": True}, {"_id": 0}):
+        clash = await db.fee_component_configs.find_one(
+            {"academic_year": target, "class_name": cfg["class_name"], "stream": cfg.get("stream"), "is_active": True}, {"_id": 1})
+        if clash:
+            skipped += 1
+            continue
+        new = dict(cfg)
+        new.update({
+            "config_id": f"fcc_{_uuid.uuid4().hex[:10]}", "academic_year": target, "is_active": True,
+            "created_at": _dt.now(_tz.utc).isoformat(), "updated_at": _dt.now(_tz.utc).isoformat(),
+            "created_by": admin.get("user_id"), "copied_from_session": source, "copy_untouched": True,
+            "late_fee": float((inst or {}).get("late_fee") or 0), "late_fee_enabled": bool(inst),
+            "fine_go_live_date": (inst or {}).get("fine_go_live_date"),
+        })
+        await db.fee_component_configs.insert_one(new)
+        copied += 1
+    # The fine is institution-wide: every configuration in the target carries the same rate (the fee amounts of an
+    # existing configuration are never touched; only its fine fields are kept in step with the institution's rule).
+    await db.fee_component_configs.update_many(
+        {"academic_year": target, "is_active": True},
+        {"$set": {"late_fee": float((inst or {}).get("late_fee") or 0), "late_fee_enabled": bool(inst),
+                  "fine_go_live_date": (inst or {}).get("fine_go_live_date")}})
+    await create_audit_log("session", target, "copy_fee_structure", {"from": source, "to": target, "copied": copied, "skipped_existing": skipped}, admin)
+    return {"from": source, "to": target, "copied": copied, "skipped_existing": skipped}
+
+
+@router.post("/sessions/copy-fees")
+async def copy_fees_between_sessions(request: Request):
+    """Admin: copy the fee structure from one session into another (never overwrites existing configurations)."""
+    admin = await require_roles(UserRole.ADMIN)(request)
+    body = await request.json()
+    src, dst = body.get("from_session"), body.get("to_session")
+    names = {s["session_name"] async for s in db.sessions.find({}, {"_id": 0, "session_name": 1})}
+    if src not in names or dst not in names or src == dst:
+        raise HTTPException(status_code=400, detail="Choose two different existing sessions.")
+    return await _copy_fee_structure(src, dst, admin)
 
 
 @router.put("/sessions/{session_id}")
@@ -282,6 +356,101 @@ async def update_session(session_id: str, request: Request):
     return await db.sessions.find_one({"session_id": session_id}, {"_id": 0})
 
 
+# Collections whose rows carry an academic year but are not "records" of the session: history/log/setup data.
+_USAGE_SKIP = {"sessions", "fee_component_configs", "audit_logs", "counters", "jobs", "reset_attempts", "refresh_tokens",
+               "jti_blocklist", "otp_challenges", "otp_send_log", "password_resets", "user_sessions", "daily_collection_reports"}
+_USAGE_LABELS = {
+    "students": "student records", "student_ledger": "fee entries", "fee_payments": "payments", "fee_installments": "fee instalments",
+    "upgradation_records": "upgrade records", "student_session_history": "enrolment history rows", "onboarding": "admission applications",
+    "class_structures": "class structures", "mark_records": "marks", "exam_definitions": "exams", "razorpay_orders": "online payment orders",
+    "pos_orders": "card-machine orders", "attendance": "attendance records", "announcements": "announcements", "issues": "issues",
+    "messages": "messages",
+}
+
+
+async def _session_usage(sess: dict) -> dict:
+    """Everything in the database that belongs to this academic session. A session can be deleted only when this is empty.
+
+    Records are found by their academic year (any collection that carries one) and, for collections that are tied to a
+    session only by date (attendance, announcements, issues, messages), by falling inside the session's dates. Fee
+    configurations are reported separately: an untouched copy made when the session was created is not a record."""
+    name = sess["session_name"]
+    start, end = sess.get("start_date") or "", sess.get("end_date") or ""
+    linked: dict = {}
+    for coll in await db.list_collection_names():
+        if coll in _USAGE_SKIP or coll.startswith("system."):
+            continue
+        n = await db[coll].count_documents({"$or": [{"academic_year": name}, {"from_academic_year": name}, {"to_academic_year": name}]})
+        if n:
+            linked[coll] = n
+    if start and end:
+        for coll, field, lo, hi in (("attendance", "date", start, end), ("announcements", "created_at", start, end + "T99"),
+                                    ("issues", "created_at", start, end + "T99"), ("messages", "created_at", start, end + "T99")):
+            if coll in await db.list_collection_names():
+                n = await db[coll].count_documents({field: {"$gte": lo, "$lte": hi}})
+                if n:
+                    linked[coll] = max(linked.get(coll, 0), n)
+    cfgs = await db.fee_component_configs.find({"academic_year": name}, {"_id": 0, "copy_untouched": 1}).to_list(500)
+    customised = sum(1 for c in cfgs if not c.get("copy_untouched"))
+    return {
+        "session_name": name,
+        "records": {_USAGE_LABELS.get(k, k.replace("_", " ")): v for k, v in sorted(linked.items())},
+        "fee_configurations": len(cfgs), "customised_fee_configurations": customised,
+        "students_inactive": await db.students.count_documents({"academic_year": name, "is_active": False}),
+        "students_active": await db.students.count_documents({"academic_year": name, "is_active": {"$ne": False}}),
+        "has_records": bool(linked) or customised > 0,
+    }
+
+
+def _blocked_message(name: str, usage: dict) -> str:
+    parts = [f"{v} {k}" for k, v in usage["records"].items()]
+    if usage["customised_fee_configurations"]:
+        parts.append(f"{usage['customised_fee_configurations']} fee configuration(s) that were set up for this session")
+    note = ""
+    if usage.get("students_inactive") and not usage.get("students_active"):
+        note = (" The students in it are inactive, but deactivating a student keeps their records, payments and fee history "
+                "with the session, so it still cannot be deleted.")
+    return (f"Session {name} cannot be deleted because records are associated with it ({', '.join(parts)}).{note} "
+            "A session that holds data is never deleted; nothing was changed.")
+
+
+@router.get("/sessions/{session_id}/usage")
+async def session_usage(session_id: str, request: Request):
+    """Admin: what is linked to a session, and whether it can be deleted."""
+    await require_roles(UserRole.ADMIN)(request)
+    sess = await db.sessions.find_one({"session_id": session_id}, {"_id": 0})
+    if not sess:
+        raise HTTPException(status_code=404, detail="Session not found")
+    usage = await _session_usage(sess)
+    usage["deletable"] = (not sess.get("is_active")) and not usage["has_records"]
+    usage["message"] = ("The active session cannot be deleted." if sess.get("is_active")
+                        else _blocked_message(sess["session_name"], usage) if usage["has_records"] else "")
+    return usage
+
+
+@router.delete("/sessions/{session_id}")
+async def delete_session(session_id: str, request: Request):
+    """Admin: delete an EMPTY session that is not active.
+
+    Refused (never partially applied) when the session is active or when any student, admission, fee, payment, attendance
+    or other academic record is linked to it. Only the session itself, and fee configurations that are untouched copies made
+    when it was created, are removed; no other session or record is read for change."""
+    admin = await require_roles(UserRole.ADMIN)(request)
+    sess = await db.sessions.find_one({"session_id": session_id}, {"_id": 0})
+    if not sess:
+        raise HTTPException(status_code=404, detail="Session not found")
+    name = sess["session_name"]
+    if sess.get("is_active"):
+        raise HTTPException(status_code=400, detail=f"{name} is the active session and cannot be deleted. Activate another session first.")
+    usage = await _session_usage(sess)
+    if usage["has_records"]:
+        raise HTTPException(status_code=409, detail=_blocked_message(name, usage))
+    removed_cfg = (await db.fee_component_configs.delete_many({"academic_year": name, "copy_untouched": True})).deleted_count
+    await db.sessions.delete_one({"session_id": session_id, "is_active": {"$ne": True}})
+    await create_audit_log("session", session_id, "delete", {"session_name": name, "fee_configurations_removed": removed_cfg}, admin)
+    return {"message": f"Session {name} deleted.", "session_name": name, "fee_configurations_removed": removed_cfg}
+
+
 @router.post("/sessions/{session_id}/activate")
 async def activate_session(session_id: str, request: Request):
     """Admin: make this the active session; the previous active becomes inactive."""
@@ -295,7 +464,7 @@ async def activate_session(session_id: str, request: Request):
     async for cur in db.sessions.find({"is_active": True}, {"_id": 0, "session_id": 1, "session_name": 1}):
         await db.sessions.update_one(
             {"session_id": cur["session_id"]},
-            {"$set": {"is_active": False, "status": _derive_status(cur["session_name"], False), "updated_at": now_iso}},
+            {"$set": {"is_active": False, "status": _status_vs_active(cur["session_name"], sess), "updated_at": now_iso}},
         )
     # Promote the chosen one.
     await db.sessions.update_one(

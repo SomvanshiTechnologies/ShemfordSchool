@@ -422,22 +422,29 @@ def calculate_grade(percentage: float) -> str:
 
 # ─── Atomic admission number generation ───────────────────────────────────────
 
-async def generate_admission_number() -> str:
+async def generate_admission_number(session: str = None) -> str:
     """
-    Generate a sequential, collision-free admission number.
-    Format: SFS2025/0001
-    Uses MongoDB atomic findAndModify (find_one_and_update) for safety.
+    Generate a sequential, collision-free admission number for an academic session.
+    Format: SFS<session start year>/0001, e.g. SFS2027/0001 for 2027-2028.
+
+    `session` is the academic year the student is being admitted into (the admin-selected session). Numbers are
+    sequential and unique within each session: one atomic counter per session start year. If a number from that
+    series already exists (imported or issued by the older calendar-year numbering) the counter moves past it, so a
+    number is never issued twice.
     """
-    year = datetime.now().year
+    m = _re.match(r"^(\d{4})-\d{4}$", session or "")
+    year = int(m.group(1)) if m else datetime.now().year
     counter_key = f"admission_{year}"
-    counter = await db.counters.find_one_and_update(
-        {"_id": counter_key},
-        {"$inc": {"seq": 1}},
-        upsert=True,
-        return_document=True
-    )
-    seq = counter["seq"]
-    return f"SFS{year}/{seq:04d}"
+    while True:
+        counter = await db.counters.find_one_and_update(
+            {"_id": counter_key},
+            {"$inc": {"seq": 1}},
+            upsert=True,
+            return_document=True
+        )
+        number = f"SFS{year}/{counter['seq']:04d}"
+        if not await db.students.find_one({"admission_number": number}, {"_id": 1}):
+            return number
 
 
 # ─── Audit logging ─────────────────────────────────────────────────────────────

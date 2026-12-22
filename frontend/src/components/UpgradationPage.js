@@ -7,6 +7,7 @@ import { Label } from './ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 import { Badge } from './ui/badge';
 import api from '../lib/api';
+import { openReceiptTab, RECEIPT_TAB_BLOCKED_MSG } from '../lib/receiptTab';
 import { useAuth } from '../contexts/AuthContext';
 import { PAYMENT_METHODS_WITH_POS, fetchPaymentMethods, fmtPaymentMethod } from '../lib/paymentMethods';
 import { useSession } from '../contexts/SessionContext';
@@ -352,13 +353,15 @@ export default function UpgradationPage() {
   // called right after either Collect Fee flow succeeds. Pass `ledgerId` to
   // scope the receipt to a single fee row (so it shows that exact fee, not the
   // other fees that shared the payment).
-  async function openReceiptPreview(paymentId, receiptNumber, ledgerId) {
+  async function openReceiptPreview(paymentId, receiptNumber, ledgerId, openTab = false) {
     if (!paymentId) return;
     try {
       const qs = ledgerId ? `?ledger_id=${encodeURIComponent(ledgerId)}` : '';
       const res = await api.get(`/fees/receipt/${paymentId}/pdf${qs}`, { responseType: 'blob' });
       const url = URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
       setReceiptPreview({ url, paymentId, receiptNumber });
+      // "Collect & Print": open the receipt in a new tab so it can be printed straight away.
+      if (openTab && !openReceiptTab(url)) toast.info(RECEIPT_TAB_BLOCKED_MSG);
     } catch {
       toast.error('Receipt generated but preview failed.');
     }
@@ -368,7 +371,10 @@ export default function UpgradationPage() {
     setReceiptPreview(null);
   }
 
-  async function payPendingFees() {
+  // printAfter=true is "Confirm & Print": the payment is saved first, then the receipt opens in a new tab.
+  const collectInFlight = React.useRef(false);
+  async function payPendingFees(printAfter = false) {
+    if (collectInFlight.current) return;   // ignore a second click while the first payment is being saved
     if (!collectIds.length) { toast.error('Select at least one entry'); return; }
     const target = collectStudent || selected;
     if (!target) return;
@@ -395,6 +401,7 @@ export default function UpgradationPage() {
     // this one). Capture before collectIds is cleared below.
     const singleLedgerId = collectIds.length === 1 ? collectIds[0] : null;
     const rowId = collectRowId;
+    collectInFlight.current = true;
     setCollectPaying(true);
     try {
       const res = await api.post('/fees/pay', payload);
@@ -406,7 +413,7 @@ export default function UpgradationPage() {
       setCollectSplitOnline('');
       setCollectPartial('');
       const collectedPaymentId = res.data.payment?.payment_id;
-      openReceiptPreview(collectedPaymentId, res.data.receipt_number, singleLedgerId);
+      openReceiptPreview(collectedPaymentId, res.data.receipt_number, singleLedgerId, printAfter === true);
       // Surface a receipt-download in that row's action column.
       if (rowId && collectedPaymentId) {
         setCollectedReceipts(prev => ({
@@ -457,11 +464,14 @@ export default function UpgradationPage() {
     } catch (e) {
       if (!e._handled) toast.error(e.response?.data?.detail || 'Payment failed');
     } finally {
+      collectInFlight.current = false;
       setCollectPaying(false);
     }
   }
 
-  async function payUpgradationFee() {
+  const upgFeeInFlight = React.useRef(false);
+  async function payUpgradationFee(printAfter = false) {
+    if (upgFeeInFlight.current) return;
     if (!result) return;
     const payload = {
       payment_method: payMethod,
@@ -476,6 +486,7 @@ export default function UpgradationPage() {
       if (cash <= 0 && online <= 0) { toast.error('Enter at least one split amount'); return; }
       payload.split_payments = { cash, online };
     }
+    upgFeeInFlight.current = true;
     setPaying(true);
     try {
       const res = await api.post(`/students/${result.student_id}/upgrade/pay-fee`, payload);
@@ -489,12 +500,13 @@ export default function UpgradationPage() {
         upgradation_fee_paid: fullyPaid ? true : prev.upgradation_fee_paid,
         receipt: res.data.receipt_number,
       }));
-      openReceiptPreview(res.data.payment?.payment_id, res.data.receipt_number);
+      openReceiptPreview(res.data.payment?.payment_id, res.data.receipt_number, undefined, printAfter === true);
       loadHistory();
       loadRecentUpgrades();
     } catch (e) {
       if (!e._handled) toast.error('Payment failed: ' + (e.response?.data?.detail || e.message));
     } finally {
+      upgFeeInFlight.current = false;
       setPaying(false);
     }
   }
@@ -553,7 +565,9 @@ export default function UpgradationPage() {
     );
   }
 
-  async function submitUpgFeePayment() {
+  const submitUpgFeeInFlight = React.useRef(false);
+  async function submitUpgFeePayment(printAfter = false) {
+    if (submitUpgFeeInFlight.current) return;
     if (!upgFeeRecord) return;
     const studentId = upgFeeRecord.student_id || selected?.student_id;
     const autoUpgrade = upgFeeRecord.auto_upgrade !== false; // default true for upgrade tab
@@ -576,6 +590,7 @@ export default function UpgradationPage() {
       payload.split_payments = { cash, online };
       payload.amount = cash + online;
     }
+    submitUpgFeeInFlight.current = true;
     setUpgFeeProcessing(true);
     try {
       const payRes = await api.post('/fees/pay', payload);
@@ -604,11 +619,12 @@ export default function UpgradationPage() {
       loadHistory();
 
       if (payRes.data.payment?.payment_id) {
-        openReceiptPreview(payRes.data.payment.payment_id, payRes.data.receipt_number, upgFeeRecord.ledger_id);
+        openReceiptPreview(payRes.data.payment.payment_id, payRes.data.receipt_number, upgFeeRecord.ledger_id, printAfter === true);
       }
     } catch (e) {
       if (!e._handled) toast.error(e.response?.data?.detail || 'Payment or upgrade failed');
     } finally {
+      submitUpgFeeInFlight.current = false;
       setUpgFeeProcessing(false);
     }
   }
@@ -1312,7 +1328,7 @@ export default function UpgradationPage() {
       {/* ── Collect Fee & Upgrade Dialog ────────────────────────────────────── */}
       {showUpgFeeDialog && upgFeeRecord && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-2xl p-4 sm:p-6 w-full max-w-md space-y-4 shadow-xl max-h-[85vh] overflow-y-auto">
+          <div className="bg-white rounded-2xl p-4 sm:p-6 w-full max-w-lg space-y-4 shadow-xl max-h-[85vh] overflow-y-auto">
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-semibold">Collect Payment</h3>
               <button onClick={() => setShowUpgFeeDialog(false)} className="text-slate-400 hover:text-slate-700"><X className="h-5 w-5" /></button>
@@ -1385,9 +1401,9 @@ export default function UpgradationPage() {
                 <Input className="h-9 text-sm" value={upgFeeRemarks} onChange={e => setUpgFeeRemarks(e.target.value)} placeholder="Optional" />
               </div>
             </div>
-            <div className="flex gap-2 justify-end pt-2">
+            <div className="flex flex-wrap gap-2 justify-end pt-2">
               <Button variant="outline" onClick={() => setShowUpgFeeDialog(false)}>Cancel</Button>
-              <Button onClick={submitUpgFeePayment} disabled={upgFeeProcessing} className="bg-orange-500 hover:bg-orange-600 text-white">
+              <Button onClick={() => submitUpgFeePayment(false)} disabled={upgFeeProcessing} className="bg-orange-500 hover:bg-orange-600 text-white">
                 {upgFeeProcessing ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : <CreditCard className="h-4 w-4 mr-2" />}
                 {upgFeeRecord?.auto_upgrade === false ? 'Collect Fee' : 'Collect & Upgrade'}
               </Button>
@@ -1399,7 +1415,7 @@ export default function UpgradationPage() {
       {/* ── Payment Dialog ───────────────────────────────────────────────────── */}
       {showPayDialog && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-2xl p-4 sm:p-6 w-full max-w-sm space-y-4 shadow-xl max-h-[85vh] overflow-y-auto">
+          <div className="bg-white rounded-2xl p-4 sm:p-6 w-full max-w-lg space-y-4 shadow-xl max-h-[85vh] overflow-y-auto">
             <h3 className="text-lg font-semibold">Collect Upgradation Fee</h3>
             <p className="text-sm text-muted-foreground">
               Amount: <strong>Rs.{fmt(result?.upgradation_fee)}</strong>
@@ -1450,9 +1466,9 @@ export default function UpgradationPage() {
                 <Input value={payRemarks} onChange={e => setPayRemarks(e.target.value)} placeholder="Optional note" />
               </div>
             </div>
-            <div className="flex gap-2 justify-end pt-2">
+            <div className="flex flex-wrap gap-2 justify-end pt-2">
               <Button variant="outline" onClick={() => setShowPayDialog(false)}>Cancel</Button>
-              <Button onClick={payUpgradationFee} disabled={paying} className="bg-orange-500 hover:bg-orange-600 text-white">
+              <Button onClick={() => payUpgradationFee(false)} disabled={paying} className="bg-orange-500 hover:bg-orange-600 text-white">
                 {paying ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : null}
                 Confirm Payment
               </Button>
@@ -1464,7 +1480,7 @@ export default function UpgradationPage() {
       {/* ── Collect Pending Fees Dialog ──────────────────────────────────────── */}
       {showCollectDialog && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-2xl p-4 sm:p-6 w-full max-w-md space-y-4 shadow-xl max-h-[85vh] overflow-y-auto">
+          <div className="bg-white rounded-2xl p-4 sm:p-6 w-full max-w-lg space-y-4 shadow-xl max-h-[85vh] overflow-y-auto">
             <h3 className="text-lg font-semibold">Collect Pending Fees</h3>
             <p className="text-sm text-muted-foreground">Student: <strong>{collectStudent?.first_name} {collectStudent?.last_name}</strong></p>
             {collectLoading ? (
@@ -1597,12 +1613,14 @@ export default function UpgradationPage() {
                 )}
               </div>
             )}
-            <div className="flex gap-2 justify-end pt-2">
+            <div className="flex flex-wrap gap-2 justify-end pt-2">
               <Button variant="outline" onClick={() => setShowCollectDialog(false)}>Cancel</Button>
               {!collectLoading && pendingEntries.length > 0 && (
-                <Button onClick={payPendingFees} disabled={collectPaying || !collectIds.length} className="bg-orange-500 hover:bg-orange-600 text-white">
+                <>
+                <Button onClick={() => payPendingFees(false)} disabled={collectPaying || !collectIds.length} className="bg-orange-500 hover:bg-orange-600 text-white">
                   {collectPaying ? <><Loader2 className="h-4 w-4 animate-spin mr-2" />Processing...</> : 'Confirm Payment'}
                 </Button>
+                </>
               )}
             </div>
           </div>

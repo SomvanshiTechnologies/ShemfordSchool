@@ -450,8 +450,8 @@ async def complete_onboarding(onboarding_id: str, request: Request):
                     raise HTTPException(status_code=400, detail="Section is full. Use admin_override if needed.")
 
     # Generate admission number
-    admission_number = await generate_admission_number()
     academic_year = app.get("academic_year") or request_session(request) or await active_session()
+    admission_number = await generate_admission_number(academic_year)
     # Past (archived) years are read-only — can't admit into a closed session.
     await ensure_session_writable(academic_year)
 

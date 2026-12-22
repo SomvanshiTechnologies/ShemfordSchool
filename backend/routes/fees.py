@@ -20,6 +20,7 @@ Stream support (class 11/12):
 Annual increase:
   - Admin can apply N% increase to all or selected classes for next session
 """
+from pymongo.errors import DuplicateKeyError
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from typing import Optional, List
@@ -35,7 +36,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import inch
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
-from reportlab.lib.enums import TA_CENTER, TA_LEFT
+from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
 
 # ── Unicode font for Rs. symbol ──────────────────────────────────────────────────
 import os as _os
@@ -80,6 +81,7 @@ from models import (
     FeeComponentType, FEE_COMPONENT_FREQUENCY
 )
 from auth_utils import get_current_user, require_roles, create_audit_log, request_session, enforce_session_scope
+from fine_engine import accrue_fines, now_iso
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -208,6 +210,33 @@ def ledger_due_totals(entries: list) -> tuple:
     return pending, overdue
 
 
+# Fee heads that fall due on the same date are listed in this order in the fee lists.
+_LEDGER_LIST_FEE_ORDER = ["registration", "admission", "caution_deposit", "annual_charge", "activity_fee", "exam_fee",
+                          "lab_fee", "ai_robotics_fee", "tuition", "e_learning", "upgradation"]
+# Settled entries (nothing left to collect) sit at the bottom of the list.
+_LEDGER_SETTLED_STATUSES = ("paid", "waived")
+
+
+def ledger_list_order(entries) -> list:
+    """Order one group of a student's fee list (one-time / yearly / monthly) for display.
+
+    Unpaid fee heads come first and fully settled ones (paid, waived) last. "Unpaid" is every status with money
+    still to collect: pending, overdue and partially_paid. Inside each section the entries run chronologically
+    by due date (same-day fees in the fixed fee order above). Python's sort is stable, so equal keys keep their
+    existing order.
+
+    DISPLAY ONLY: a new list is returned and nothing is written back. Totals, payment allocation (which picks
+    the oldest due first by its own query) and the payment history do not use this order.
+    """
+    def key(e):
+        settled = 1 if e.get("status") in _LEDGER_SETTLED_STATUSES else 0
+        comp = e.get("fee_component") or ""
+        rank = _LEDGER_LIST_FEE_ORDER.index(comp) if comp in _LEDGER_LIST_FEE_ORDER else len(_LEDGER_LIST_FEE_ORDER)
+        return (settled, str(e.get("due_date") or "9999-99-99")[:10], rank, str(e.get("month") or ""))
+
+    return sorted(entries, key=key)
+
+
 def get_academic_year_months(academic_year: str) -> List[str]:
     start_year = int(academic_year.split("-")[0])
     months = []
@@ -320,6 +349,17 @@ async def check_sibling(student_id: str, parent_id: Optional[str], parent_email:
     return await db.students.count_documents(q) > 0
 
 
+def _monthly_part_payment_error(entry: dict, paid_now: float, remaining: float):
+    """Monthly fees (tuition, e-learning) are paid in full: an amount that would leave one part-paid is refused."""
+    if entry.get("fee_type") == "monthly" and 0.005 < paid_now < remaining - 0.005:
+        name = (entry.get("description") or "this monthly fee").replace(" (seeded due)", "")
+        return HTTPException(
+            status_code=400,
+            detail=f"Monthly fees must be paid in full: {name} is Rs.{remaining:,.2f}, but this payment would cover only "
+                   f"Rs.{paid_now:,.2f} of it. No payment was recorded. Enter an amount that covers whole monthly fees.")
+    return None
+
+
 async def refresh_overdue_for_student(student_id: str):
     """Mark pending ledger entries as overdue when past grace period; apply late fee."""
     student = await db.students.find_one({"student_id": student_id}, {"_id": 0})
@@ -340,28 +380,8 @@ async def refresh_overdue_for_student(student_id: str):
         {"$set": {"status": "overdue"}}
     )
 
-    # Apply late fees for overdue tuition entries (if class config has it enabled)
-    if cfg and cfg.get("late_fee_enabled") and cfg.get("late_fee", 0) > 0:
-        late_fee_amount = cfg["late_fee"]
-        overdue_no_late = await db.student_ledger.find({
-            "student_id": student_id,
-            "status": "overdue",
-            "late_fee_applied": 0,
-            "fee_component": "tuition"
-        }, {"_id": 0}).to_list(100)
-        for entry in overdue_no_late:
-            new_net = entry["gross_amount"] - entry.get("concession_amount", 0) + late_fee_amount
-            # Keep remaining_balance in sync with the bumped net_amount. Otherwise
-            # the late fee is never collectable: a stale remaining_balance (left at
-            # the pre-late-fee net) means a "full" payment settles only the original
-            # amount and leaves the late fee as a perpetual residual.
-            already_paid = float(entry.get("amount_paid", 0) or 0)
-            new_remaining = round(new_net - already_paid, 2)
-            await db.student_ledger.update_one(
-                {"ledger_id": entry["ledger_id"]},
-                {"$set": {"late_fee_applied": late_fee_amount, "net_amount": new_net,
-                          "remaining_balance": new_remaining}}
-            )
+    # Daily fine: the class's Late Fee (Fee Configuration) is charged per day after the due date, tuition only.
+    await accrue_fines({"student_id": student_id}, database=db)
 
     # Self-heal: remaining_balance must always equal net_amount - amount_paid for
     # any entry that still owes money. Legacy rows where a late fee bumped
@@ -669,6 +689,27 @@ async def list_fee_component_configs(
     return configs
 
 
+async def _institution_fine() -> Optional[dict]:
+    """The institution-wide daily fine: one rate for every class and session, kept identical on every active fee
+    configuration so the fine engine (which reads each student's class configuration) always sees the same rule."""
+    cfg = await db.fee_component_configs.find_one(
+        {"is_active": True, "late_fee_enabled": True, "late_fee": {"$gt": 0}}, {"_id": 0},
+        sort=[("fine_go_live_date", 1)])
+    return cfg
+
+
+async def _apply_institution_fine(rate: float, keep_config_id: Optional[str] = None):
+    """Set (or switch off, rate 0) the daily fine on every active fee configuration. The go-live date is kept when the
+    fine was already on, otherwise it is today: fees already overdue that day start at Rs.0."""
+    on = rate > 0
+    existing = await _institution_fine()
+    go_live = (existing or {}).get("fine_go_live_date") if on else None
+    go_live = (go_live or date.today().isoformat()) if on else None
+    await db.fee_component_configs.update_many(
+        {"is_active": True},
+        {"$set": {"late_fee": rate, "late_fee_enabled": on, "fine_go_live_date": go_live}})
+
+
 @router.post("/fees/components")
 async def create_fee_component_config(request: Request):
     """Create or replace fee component config for a class+stream+year."""
@@ -678,6 +719,9 @@ async def create_fee_component_config(request: Request):
     if user["role"] == UserRole.ACCOUNTANT and any(float(body.get(k) or 0) for k in (
             "sibling_admission_discount_amount", "sibling_tuition_discount_amount")):
         raise HTTPException(status_code=403, detail="Discounts can only be configured by an admin.")
+
+    if user["role"] == UserRole.ACCOUNTANT and float(body.get("late_fee") or 0) > 0:
+        raise HTTPException(status_code=403, detail="The daily fine can only be configured by an admin.")
 
     academic_year = body.get("academic_year", current_academic_year())
     class_name = body.get("class_name")
@@ -691,6 +735,17 @@ async def create_fee_component_config(request: Request):
 
     validate_academic_year(academic_year)  # #14
     validate_fee_amounts(body)             # #13
+
+    prev_cfg = await db.fee_component_configs.find_one(
+        {"class_name": class_name, "stream": stream, "academic_year": academic_year, "is_active": True}, {"_id": 0})
+    # The fine is institution-wide: a new or re-saved configuration inherits it, and an admin who enters a rate here
+    # sets it for every class (applied after the insert below).
+    inst = await _institution_fine()
+    body_rate = float(body.get("late_fee") or 0)
+    admin_sets_fine = body_rate > 0 and (not inst or body_rate != float(inst.get("late_fee") or 0))
+    eff_rate = body_rate if admin_sets_fine else float((inst or {}).get("late_fee") or 0)
+    fine_on = eff_rate > 0
+    fine_go_live = ((inst or {}).get("fine_go_live_date") if inst else None) or (date.today().isoformat() if fine_on else None)
 
     # Deactivate existing config for this class+stream+year
     await db.fee_component_configs.update_many(
@@ -714,8 +769,9 @@ async def create_fee_component_config(request: Request):
         e_learning_fee=float(body.get("e_learning_fee", 0)),
         upgradation_fee=float(body.get("upgradation_fee", 0)),
         due_day=int(body.get("due_day", 10)),
-        late_fee=float(body.get("late_fee", 0)),
-        late_fee_enabled=bool(body.get("late_fee_enabled", False)),
+        late_fee=eff_rate,
+        late_fee_enabled=fine_on,
+        fine_go_live_date=fine_go_live,
         sibling_admission_discount_amount=float(body.get("sibling_admission_discount_amount", 0)),
         sibling_tuition_discount_amount=float(body.get("sibling_tuition_discount_amount", 0)),
         notes=body.get("notes"),
@@ -725,6 +781,10 @@ async def create_fee_component_config(request: Request):
     d["created_at"] = d["created_at"].isoformat()
     await db.fee_component_configs.insert_one(d)
     d.pop("_id", None)
+    if admin_sets_fine:
+        await _apply_institution_fine(eff_rate)
+        await accrue_fines()
+        d["late_fee"], d["late_fee_enabled"] = eff_rate, True
 
     await create_audit_log("fee_component_config", cfg.config_id, "create", {
         "class_name": class_name, "stream": stream, "academic_year": academic_year
@@ -748,6 +808,9 @@ async def update_fee_component_config(config_id: str, request: Request):
             for k in ("sibling_admission_discount_amount", "sibling_tuition_discount_amount")):
         raise HTTPException(status_code=403, detail="Discounts can only be configured by an admin.")
 
+    if user["role"] == UserRole.ACCOUNTANT and "late_fee" in body and float(body.get("late_fee") or 0) != float(cfg.get("late_fee") or 0):
+        raise HTTPException(status_code=403, detail="The daily fine can only be configured by an admin.")
+
     # Identity fields (class / stream / year) are editable from the dialog too —
     # previously they were dropped, so changing the stream silently did nothing.
     # Normalize stream ("" -> None) and de-dupe: deactivate any OTHER active
@@ -770,11 +833,18 @@ async def update_fee_component_config(config_id: str, request: Request):
         "sibling_admission_discount_amount", "sibling_tuition_discount_amount", "notes"
     ]
     update = {k: body[k] for k in allowed_fields if k in body}
+    fine_rate_changed = "late_fee" in body and float(body.get("late_fee") or 0) != float(cfg.get("late_fee") or 0)
+    update.pop("late_fee", None)            # the fine is institution-wide: handled below for every configuration
+    update.pop("late_fee_enabled", None)
+    update["copy_untouched"] = False      # edited by hand: it is no longer an untouched copy (matters when deleting a session)
     update["class_name"] = new_class
     update["stream"] = new_stream
     update["academic_year"] = new_year
     update["updated_at"] = datetime.now(timezone.utc).isoformat()
     await db.fee_component_configs.update_one({"config_id": config_id}, {"$set": update})
+    if fine_rate_changed:
+        await _apply_institution_fine(float(body.get("late_fee") or 0))
+        await accrue_fines()
 
     updated = await db.fee_component_configs.find_one({"config_id": config_id}, {"_id": 0})
     await create_audit_log("fee_component_config", config_id, "update", update, user)
@@ -1035,6 +1105,8 @@ async def get_student_ledger(student_id: str, request: Request):
     for e in entries:
         ft = e.get("fee_type", "monthly")
         grouped.get(ft, grouped["monthly"]).append(e)
+    # Unpaid fee heads first, paid ones at the bottom, each section by due date (display order only)
+    grouped = {k: ledger_list_order(v) for k, v in grouped.items()}
 
     return {
         "student": {
@@ -1140,6 +1212,17 @@ async def record_admission_payment(request: Request):
     if first_tuition:
         pending_entries.append(first_tuition)
 
+    # ... and the first month's E-Learning fee, which the admission fee breakdown (and the "Total due at
+    # admission" shown to the user) already includes. Without this it was left unpaid and went overdue.
+    first_elearning = await db.student_ledger.find_one({
+        "student_id": student_id,
+        "fee_component": "e_learning",
+        "month": admission_month,
+        "status": "pending"
+    }, {"_id": 0})
+    if first_elearning:
+        pending_entries.append(first_elearning)
+
     if not pending_entries:
         raise HTTPException(status_code=400, detail="No pending admission fees found")
 
@@ -1166,6 +1249,16 @@ async def record_admission_payment(request: Request):
     else:
         collect_total = total_amount
     is_partial = collect_total < total_amount - 0.01
+
+    # Monthly fees (the first month's tuition / e-learning) cannot be part-paid: refuse before anything is written.
+    left = collect_total
+    for e in pending_entries:
+        due_here = float(e["net_amount"])
+        take = round(min(left, due_here), 2) if left > 0.005 else 0.0
+        err = _monthly_part_payment_error(e, take, due_here)
+        if err:
+            raise err
+        left = round(left - take, 2)
 
     today = datetime.now().strftime("%Y-%m-%d")
     receipt_number = await get_next_receipt_number()
@@ -1238,9 +1331,14 @@ async def record_admission_payment(request: Request):
             async with session.start_transaction():
                 await db.fee_payments.insert_one(pay_dict, session=session)
                 await db.student_ledger.bulk_write(ledger_updates, session=session)
+    except DuplicateKeyError:
+        raise _duplicate_transaction_error(transaction_id)
     except Exception:
         # Replica set not available (standalone dev instance) — fall back to non-atomic
-        await db.fee_payments.insert_one(pay_dict)
+        try:
+            await db.fee_payments.insert_one(pay_dict)
+        except DuplicateKeyError:
+            raise _duplicate_transaction_error(transaction_id)
         await db.student_ledger.bulk_write(ledger_updates)
 
     # Update onboarding record if exists. Only flag as fully paid when the whole
@@ -1418,9 +1516,9 @@ async def pay_fee(request: Request):
     Rules:
     - Must pay oldest overdue/pending first (no skip).
     - Multi-entry payment is full-only (must clear each entry).
-    - Single-entry payment may be PARTIAL: pass `amount` <= remaining_balance.
-      The entry's amount_paid is incremented and status becomes
-      'partially_paid' until remaining_balance reaches 0, then 'paid'.
+    - A payment may be PARTIAL (pass `amount` <= the total due) only across non-monthly fees. Monthly fees (tuition,
+      e-learning) must be paid in full: an amount that would leave one part-paid is refused with a 400 and nothing
+      is recorded. Older fees that were already part-paid stay collectable.
     """
     user = await get_current_user(request)
     body = await request.json()
@@ -1527,6 +1625,10 @@ async def pay_fee(request: Request):
             pay_here = round(min(remaining_to_apply, rem), 2)
             per_entry_paid[e["ledger_id"]] = pay_here
             remaining_to_apply = round(remaining_to_apply - pay_here, 2)
+        for e in entries_to_pay:
+            err = _monthly_part_payment_error(e, per_entry_paid.get(e["ledger_id"], 0), _entry_remaining(e))
+            if err:
+                raise err
         total = partial_amount
         is_partial = partial_amount < total_due - 0.01
     else:
@@ -1626,9 +1728,14 @@ async def pay_fee(request: Request):
             async with session.start_transaction():
                 await db.fee_payments.insert_one(pay_dict, session=session)
                 await db.student_ledger.bulk_write(ledger_updates, session=session)
+    except DuplicateKeyError:
+        raise _duplicate_transaction_error(transaction_id)
     except Exception:
         # Replica set not available (standalone dev instance) — fall back to non-atomic
-        await db.fee_payments.insert_one(pay_dict)
+        try:
+            await db.fee_payments.insert_one(pay_dict)
+        except DuplicateKeyError:
+            raise _duplicate_transaction_error(transaction_id)
         await db.student_ledger.bulk_write(ledger_updates)
 
     await refresh_overdue_for_student(student_id)
@@ -1882,6 +1989,7 @@ async def apply_concession(request: Request):
 
     if not (0 <= concession_percent <= 100):
         raise HTTPException(status_code=400, detail="Concession must be 0–100%")
+    category = await _require_active_category(body.get("category_id"))
 
     student = await db.students.find_one({"student_id": student_id}, {"_id": 0})
     if not student:
@@ -1915,6 +2023,13 @@ async def apply_concession(request: Request):
                 "concession_amount": total_conc,
                 "concession_reason": combined_reason,
                 "net_amount": new_net,
+                # keep the balance in step with the new net, otherwise reports overstate what is owed until the
+                # student's ledger is next opened
+                "remaining_balance": round(max(new_net - float(entry.get("amount_paid", 0) or 0), 0), 2),
+                "concession_applied_at": datetime.now(timezone.utc).isoformat(),
+                "concession_category": category["name"],
+                "concession_category_id": category["category_id"],
+                "concession_category_sibling": bool(category.get("counts_as_sibling")),
             }}
         ))
     if ops:
@@ -1922,21 +2037,112 @@ async def apply_concession(request: Request):
     updated = len(ops)
 
     await create_audit_log("concession", student_id, "apply_concession", {
-        "percent": concession_percent, "reason": reason, "entries": updated
+        "percent": concession_percent, "reason": reason, "entries": updated,
+        "category": category["name"], "category_id": category["category_id"],
     }, user)
     return {"message": f"{concession_percent}% concession applied to {updated} entries", "entries_updated": updated}
+
+
+_DEFAULT_DISCOUNT_CATEGORIES = [
+    {"name": "Staff Ward", "counts_as_sibling": False},
+    {"name": "Sibling",    "counts_as_sibling": True},    # a manual sibling concession is reported with the sibling discounts
+    {"name": "Merit",      "counts_as_sibling": False},
+    {"name": "Other",      "counts_as_sibling": False},
+]
+
+
+async def _ensure_default_categories():
+    """First use only: seed the starting categories. They are ordinary rows afterwards (rename, disable, add more)."""
+    if await db.discount_categories.count_documents({}) > 0:
+        return
+    for i, c in enumerate(_DEFAULT_DISCOUNT_CATEGORIES):
+        await db.discount_categories.update_one(
+            {"name_key": c["name"].lower()},
+            {"$setOnInsert": {"category_id": f"dcat_{uuid.uuid4().hex[:10]}", "name": c["name"], "name_key": c["name"].lower(),
+                              "counts_as_sibling": c["counts_as_sibling"], "active": True, "sort_order": i,
+                              "created_at": datetime.now(timezone.utc).isoformat()}},
+            upsert=True)
+
+
+async def _require_active_category(category_id) -> dict:
+    if not category_id:
+        raise HTTPException(status_code=400, detail="Choose a discount category for this concession.")
+    await _ensure_default_categories()
+    cat = await db.discount_categories.find_one({"category_id": category_id}, {"_id": 0})
+    if not cat:
+        raise HTTPException(status_code=400, detail="Unknown discount category.")
+    if not cat.get("active", True):
+        raise HTTPException(status_code=400, detail=f"The discount category '{cat['name']}' is disabled.")
+    return cat
+
+
+@router.get("/fees/discount-categories")
+async def list_discount_categories(request: Request, include_inactive: bool = False):
+    await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
+    await _ensure_default_categories()
+    q = {} if include_inactive else {"active": True}
+    return await db.discount_categories.find(q, {"_id": 0, "name_key": 0}).sort("sort_order", 1).to_list(200)
+
+
+@router.post("/fees/discount-categories")
+async def create_discount_category(request: Request):
+    user = await require_roles(UserRole.ADMIN)(request)
+    body = await request.json()
+    name = (body.get("name") or "").strip()
+    if not name or len(name) > 60:
+        raise HTTPException(status_code=400, detail="Category name is required (up to 60 characters).")
+    await _ensure_default_categories()
+    if await db.discount_categories.find_one({"name_key": name.lower()}):
+        raise HTTPException(status_code=409, detail=f"A discount category named '{name}' already exists.")
+    last = await db.discount_categories.find({}, {"sort_order": 1}).sort("sort_order", -1).limit(1).to_list(1)
+    cat = {"category_id": f"dcat_{uuid.uuid4().hex[:10]}", "name": name, "name_key": name.lower(),
+           "counts_as_sibling": bool(body.get("counts_as_sibling", False)), "active": True,
+           "sort_order": (last[0]["sort_order"] + 1) if last else 0, "created_at": datetime.now(timezone.utc).isoformat()}
+    await db.discount_categories.insert_one(dict(cat))
+    await create_audit_log("discount_category", cat["category_id"], "create", {"name": name}, user)
+    cat.pop("_id", None); cat.pop("name_key", None)
+    return cat
+
+
+@router.put("/fees/discount-categories/{category_id}")
+async def update_discount_category(category_id: str, request: Request):
+    """Rename or enable/disable a category. Fees already discounted keep the name they were given."""
+    user = await require_roles(UserRole.ADMIN)(request)
+    body = await request.json()
+    cat = await db.discount_categories.find_one({"category_id": category_id}, {"_id": 0})
+    if not cat:
+        raise HTTPException(status_code=404, detail="Discount category not found")
+    upd = {}
+    if "name" in body:
+        name = (body.get("name") or "").strip()
+        if not name or len(name) > 60:
+            raise HTTPException(status_code=400, detail="Category name is required (up to 60 characters).")
+        clash = await db.discount_categories.find_one({"name_key": name.lower(), "category_id": {"$ne": category_id}})
+        if clash:
+            raise HTTPException(status_code=409, detail=f"A discount category named '{name}' already exists.")
+        upd["name"], upd["name_key"] = name, name.lower()
+    if "active" in body:
+        upd["active"] = bool(body["active"])
+    if not upd:
+        raise HTTPException(status_code=400, detail="Nothing to update.")
+    await db.discount_categories.update_one({"category_id": category_id}, {"$set": upd})
+    await create_audit_log("discount_category", category_id, "update", upd, user)
+    out = await db.discount_categories.find_one({"category_id": category_id}, {"_id": 0, "name_key": 0})
+    return out
 
 
 @router.get("/fees/concessions")
 async def list_concessions(request: Request):
     await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
     pipeline = [
-        {"$match": {"concession_amount": {"$gt": 0}, "status": {"$in": ["pending", "overdue", "paid"]}}},
+        {"$match": {"concession_amount": {"$gt": 0}, "status": {"$in": ["pending", "overdue", "partially_paid", "paid"]}}},
         {"$group": {
             "_id": "$student_id",
             "total_concession": {"$sum": "$concession_amount"},
             "reason":           {"$first": "$concession_reason"},
             "entries":          {"$sum": 1},
+            "categories":       {"$addToSet": "$concession_category"},
+            "applied_at":       {"$max": "$concession_applied_at"},
         }},
     ]
     results = await db.student_ledger.aggregate(pipeline).to_list(1000)
@@ -1965,6 +2171,9 @@ async def list_concessions(request: Request):
                 "total_concession": r["total_concession"],
                 "reason":           r["reason"],
                 "entries":          r["entries"],
+                # None for older discounts that were never given a category (nothing is invented for them)
+                "category":         ", ".join(sorted(c for c in r.get("categories", []) if c)) or None,
+                "applied_on":       (str(r["applied_at"])[:10] if r.get("applied_at") else None),
             })
     return out
 
@@ -2071,6 +2280,50 @@ def _payment_mode_label(method) -> str:
     return m.replace("_", " ").title()
 
 
+# Order in which fee heads that fall due on the same date are listed on a receipt.
+_RECEIPT_FEE_ORDER = ["registration", "admission", "caution_deposit", "annual_charge", "activity_fee", "exam_fee",
+                      "lab_fee", "ai_robotics_fee", "tuition", "e_learning", "upgradation"]
+
+
+def _receipt_display_order(entries) -> list:
+    """The fee entries of a receipt in due-date order (same-day fees in the fixed order above).
+
+    DISPLAY ONLY: returns a new sorted list for printing. It is never used to allocate a payment or to
+    change a ledger record, and the receipt amounts do not depend on the order.
+    """
+    def rank(e):
+        comp = e.get("fee_component") or ""
+        return _RECEIPT_FEE_ORDER.index(comp) if comp in _RECEIPT_FEE_ORDER else len(_RECEIPT_FEE_ORDER)
+
+    return sorted(entries, key=lambda e: (str(e.get("due_date") or "9999-99-99")[:10], rank(e), str(e.get("month") or ""),
+                                          str(e.get("description") or "")))
+
+
+
+def _duplicate_transaction_error(transaction_id) -> HTTPException:
+    """409 for a payment whose transaction/reference id was already recorded (unique index on fee_payments)."""
+    return HTTPException(
+        status_code=409,
+        detail=f"Transaction / reference ID '{transaction_id}' is already recorded on another payment. "
+               "No payment was created. Check the reference, or leave it blank for cash.",
+    )
+
+
+def _split_parts(split) -> list:
+    """[(label, amount)] for a split payment's {mode: amount} breakdown (zero amounts dropped).
+    Empty for non-split payments, so callers can use it as a flag."""
+    parts = []
+    if isinstance(split, dict):
+        for mode, amt in split.items():
+            try:
+                amt = round(float(amt or 0), 2)
+            except (TypeError, ValueError):
+                continue
+            if amt > 0:
+                parts.append((_payment_mode_label(mode), amt))
+    return parts
+
+
 def _draw_receipt_copy(c, x, y, w, h, d, copy_label):
     """Draw one receipt copy inside the box whose bottom-left corner is (x, y).
 
@@ -2133,7 +2386,7 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label):
         c.drawRightString(rx, ly, right)
 
     # ── Fee table: 6pt, left-aligned columns as in the reference ──────────────
-    cols = [0.015, 0.29, 0.47, 0.63, 0.73, 0.865]
+    cols = [0.015, 0.30, 0.47, 0.63, 0.73, 0.865]
     xs = [ix + f * iw for f in cols]
     headers = ["Fees Type", "Fees Code", "Amount", "Fine", "Discount", "Total"]
     row_h = 13.5
@@ -2154,7 +2407,7 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label):
         c.drawString(xs[i], hdr_top + 4.5, htxt)
 
     # rows — capped to what fits above the totals block
-    reserved = 58
+    reserved = 58 + (12 if d.get("split_parts") else 0)   # the split breakdown line needs its own space
     max_rows = max(1, int((hdr_top - (y + pad + reserved)) // row_h))
     visible = d["rows"][:max_rows]
     overflow = len(d["rows"]) - len(visible)
@@ -2169,12 +2422,21 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label):
         c.setFillColor(colors.white)
         c.rect(ix, body_top, iw, row_h, stroke=1, fill=1)
         c.setFillColor(colors.black)
-        cells = [_clip(row["fees_type"], (cols[1] - cols[0]) * iw - 4),
-                 _clip(row["fees_code"], (cols[2] - cols[1]) * iw - 4),
+        cells = [row["fees_type"], row["fees_code"],
                  _money(row["amount"]), _money(row["fine"]),
                  _money(row["discount"]), _money(row["total"])]
         for i, cell in enumerate(cells):
-            c.drawString(xs[i], body_top + 4.5, cell)
+            if i < 2:
+                # Fee type / code: shrink a long name to fit its column rather than cutting characters off
+                limit = (cols[i + 1] - cols[i]) * iw - 4
+                fs = 6.0
+                while fs > 4.0 and c.stringWidth(str(cell), _PDF_FONT_REG, fs) > limit:
+                    fs -= 0.25
+                c.setFont(_PDF_FONT_REG, fs)
+                c.drawString(xs[i], body_top + 4.5, _clip(cell, limit) if fs <= 4.0 else str(cell))
+                c.setFont(_PDF_FONT_REG, 6)
+            else:
+                c.drawString(xs[i], body_top + 4.5, cell)
 
     if overflow > 0:
         body_top -= row_h
@@ -2209,6 +2471,14 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label):
     c.drawCentredString(cx, meta_top - 30.0, f"In Words : {d['in_words']}")
     c.drawString(ix, meta_top - 47.3, f"Payment Mode : {d['payment_mode']}")
     c.drawRightString(rx, meta_top - 47.3, f"Status: {d['status']}")
+    # Split payment: show what was paid by each mode, e.g. Cash Rs.1,000.00 + Online Rs.2,000.00 = Total Rs.3,000.00
+    if d.get("split_parts"):
+        line = " + ".join(f"{lbl} {_money(amt)}" for lbl, amt in d["split_parts"]) + f" = Total {_money(d['paid'])}"
+        size = 7.5
+        while size > 5.5 and c.stringWidth(line, _PDF_FONT_BOLD, size) > iw:
+            size -= 0.25
+        c.setFont(_PDF_FONT_BOLD, size)
+        c.drawString(ix, meta_top - 58.0, line)
 
 
 
@@ -2278,7 +2548,7 @@ async def download_receipt_pdf(payment_id: str, request: Request, ledger_id: Opt
         return (e.get("fee_component", "") or "").replace("_", " ").title()
 
     rows = []
-    for e in entries:
+    for e in _receipt_display_order(entries):
         rows.append({
             "fees_type": e.get("description", "") or "—",
             "fees_code": _fee_code(e),
@@ -2336,52 +2606,37 @@ async def download_receipt_pdf(payment_id: str, request: Request, ledger_id: Opt
         "paid":         paid,
         "in_words":     _amount_in_words(paid),
         "payment_mode": _payment_mode_label(payment.get("payment_method")),
+        "split_parts":  _split_parts(payment.get("split_payments")),
         "status":       "Paid" if paid >= grand_total - 0.01 else "Partial",
     }
 
-    # ── One student per half-sheet; the two copies sit side by side ──────
-    # An A4 therefore carries two students: this receipt occupies the TOP half,
-    # and the horizontal cut line marks where the next student's half begins.
-    # Copy height still grows with the fee lines, capped to stay inside the half.
+    # ── One copy per A4 page: Office copy on page 1, Student copy on page 2 ──────
     buffer = io.BytesIO()
     page_w, page_h = A4
     c = _pdfcanvas.Canvas(buffer, pagesize=A4)
     c.setTitle(f"Fee Receipt {receipt_data['payment_id']}")
 
-    half = page_h / 2
-    margin, gutter = 18, 10
-    copy_w = (page_w - 2 * margin - gutter) / 2
-    copy_h = min(252 + max(0, len(rows) - 1) * 13.5, half - 34)
-    copy_y = page_h - 22 - copy_h
+    # A4 portrait, ONE copy per page: page 1 = Office Copy, page 2 = Student Copy. Each copy uses the
+    # whole page width and is drawn at scale k (up to 1.8x the old text size) so it is easy to read, and
+    # EVERY fee row is listed. k shrinks only for a long fee list and never below 1.0 (the old size).
+    margin, top_margin, bottom_margin = 18, 22, 30
+    avail_h = page_h - top_margin - bottom_margin
+    base_h = 252 + max(0, len(rows) - 1) * 13.5 + (12 if receipt_data["split_parts"] else 0)
+    k = min(1.8, avail_h / base_h)
+    if k < 1.0:
+        # An extremely long list (about 40+ fee rows): keep the old text size and let the surplus rows
+        # collapse into the existing "+ N more fee line(s)" summary row.
+        k, base_h = 1.0, avail_h
+    base_w = (page_w - 2 * margin) / k
+    copy_h = base_h * k
 
-    _draw_receipt_copy(c, margin, copy_y, copy_w, copy_h, receipt_data, "Office Copy")
-    _draw_receipt_copy(c, margin + copy_w + gutter, copy_y, copy_w, copy_h,
-                       receipt_data, "Student Copy")
-
-    c.setStrokeColor(colors.HexColor("#999999"))
-    c.setLineWidth(0.6)
-
-    # Vertical cut: separates Office from Student copy
-    mid_x = margin + copy_w + gutter / 2
-    c.setDash(4, 3)
-    c.line(mid_x, copy_y - 8, mid_x, copy_y + copy_h + 8)
-    c.setDash()
-
-    c.setFont(_PDF_FONT_REG, 6.5)
-    label = "CUT HERE"
-    lw = c.stringWidth(label, _PDF_FONT_REG, 6.5)
-    # vertical label
-    c.saveState()
-    c.translate(mid_x, copy_y + copy_h / 2)
-    c.rotate(90)
-    c.setFillColor(colors.white)
-    c.rect(-lw / 2 - 4, -3.2, lw + 8, 7.5, stroke=0, fill=1)
-    c.setFillColor(colors.HexColor("#999999"))
-    c.setFont(_PDF_FONT_REG, 6.5)
-    c.drawCentredString(0, -2, label)
-    c.restoreState()
-
-    c.showPage()
+    for label in ("Office Copy", "Student Copy"):
+        c.saveState()
+        c.translate(margin, page_h - top_margin - copy_h)
+        c.scale(k, k)
+        _draw_receipt_copy(c, 0, 0, base_w, base_h, receipt_data, label)
+        c.restoreState()
+        c.showPage()
     c.save()
     buffer.seek(0)
     # FeesReceipt_StudentName.pdf — strip anything that isn't alphanumeric so the
@@ -2464,7 +2719,7 @@ async def get_receipt_details(payment_id: str, request: Request):
     total_paid = round(float(payment.get("amount", 0)), 2)
     n_entries = len(entries)
     items = []
-    for e in entries:
+    for e in _receipt_display_order(entries):
         net = float(e.get("net_amount", 0))
         bal = 0.0 if e.get("status") == "paid" else float(e.get("remaining_balance", 0) or 0)
         paid_here = total_paid if n_entries == 1 else (round(net - bal, 2) if bal > 0 else net)
@@ -2503,6 +2758,8 @@ async def get_receipt_details(payment_id: str, request: Request):
         "paid": total_paid,
         "in_words": _amount_in_words(total_paid),
         "payment_mode": _payment_mode_label(payment.get("payment_method")),
+        # Per-mode amounts for a split payment (empty list otherwise); they add up to `paid`.
+        "split_breakdown": [{"mode": lbl, "amount": amt} for lbl, amt in _split_parts(payment.get("split_payments"))],
         "status": "Paid",
         "remarks": payment.get("remarks") or "",
     }
@@ -2700,6 +2957,19 @@ async def report_fees_collection(
     )
 
 
+def _collected_by_payment(entry: dict, payment_id) -> float:
+    """What this one payment actually put towards this fee.
+
+    A fee paid in instalments is linked to several payments, so adding its full net amount for each of them
+    double-counts. Each payment's share is recorded in the entry's `payment_allocations`; fees written before
+    allocations existed have none, and fall back to the full net amount.
+    """
+    allocations = entry.get("payment_allocations") or []
+    if not allocations:
+        return float(entry.get("net_amount", 0))
+    return round(sum(float(a.get("amount", 0)) for a in allocations if a.get("payment_id") == payment_id), 2)
+
+
 async def _collect_report_rows(
     duration: str = "today",
     start_date: Optional[str] = None,
@@ -2817,7 +3087,7 @@ async def _collect_report_rows(
             for e in linked:
                 cat = _category(e)
                 row = _ensure(cat)
-                row["total_collected"] += float(e.get("net_amount", 0))
+                row["total_collected"] += _collected_by_payment(e, p.get("payment_id"))
                 row["payments_count"] += 1
                 d = e.get("due_date")
                 if d and (row["due_date"] is None or d > row["due_date"]):
@@ -2854,6 +3124,7 @@ async def report_fees_due(
     end_date: Optional[str] = None,
     student_id: Optional[str] = None,
     academic_year: Optional[str] = None,
+    student_status: str = "active",   # active | inactive | all
 ):
     """Due Fees Report — JSON for the dashboard."""
     user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
@@ -2863,7 +3134,7 @@ async def report_fees_due(
         fee_component=fee_component, fee_month=fee_month,
         as_of_date=as_of_date, duration=duration,
         start_date=start_date, end_date=end_date,
-        student_id=student_id, academic_year=academic_year,
+        student_id=student_id, academic_year=academic_year, student_status=student_status,
     )
 
 
@@ -2879,8 +3150,12 @@ async def _due_report_rows(
     end_date: Optional[str] = None,
     student_id: Optional[str] = None,
     academic_year: Optional[str] = None,
+    student_status: str = "active",
 ) -> list:
-    """Internal: shared query body for JSON, PDF, and Excel due-report endpoints."""
+    """Internal: shared query body for JSON, PDF, and Excel due-report endpoints.
+
+    `student_status` picks whose dues are listed: active (default, as before), inactive, or all. Only the student
+    selection changes; the fee entries and balances themselves are read exactly as before."""
     ledger_query: dict = {"status": {"$in": ["pending", "overdue", "partially_paid"]}}
     if academic_year:
         ledger_query["academic_year"] = academic_year
@@ -2905,11 +3180,19 @@ async def _due_report_rows(
         return []
 
     student_ids = list({e["student_id"] for e in entries})
+    status = (student_status or "active").strip().lower()
+    if status not in ("active", "inactive", "all"):
+        raise HTTPException(status_code=400, detail="student_status must be active, inactive or all")
+    student_q: dict = {"student_id": {"$in": student_ids}}
+    if status == "active":
+        student_q["is_active"] = True
+    elif status == "inactive":
+        student_q["is_active"] = False
     students = await db.students.find(
-        {"student_id": {"$in": student_ids}, "is_active": True},
-        {"_id": 0, "student_id": 1, "first_name": 1, "last_name": 1, "class_name": 1,
+        student_q,
+        {"_id": 0, "student_id": 1, "first_name": 1, "last_name": 1, "class_name": 1, "is_active": 1,
          "section": 1, "admission_number": 1, "phone": 1, "parent_name": 1, "parent_phone": 1}
-    ).to_list(5000)
+    ).to_list(50000)
     student_map = {s["student_id"]: s for s in students}
 
     def norm(v: Optional[str]) -> str:
@@ -2956,6 +3239,7 @@ async def _due_report_rows(
             "guardian":         s.get("parent_name", "") or "",
             "class_section":    f"{s.get('class_name','')}{(' (' + s.get('section') + ')') if s.get('section') else ''}",
             "fee_types":        cat,
+            "student_status":   "Active" if s.get("is_active") else "Inactive",
             "amount":           0.0,
             "paid":             0.0,
             "balance":          0.0,
@@ -3034,6 +3318,7 @@ DUE_EXPORT_COLUMNS = [
     ("Class (Section)",  "class_section",     _fmt_str,        "L"),
     ("Fees Type",        "fee_types",         _fmt_fee_types,  "L"),
     ("Oldest Due",       "oldest_due",        _fmt_date,       "C"),
+    ("Student Status",   "student_status",    _fmt_str,        "C"),
     ("Amount (Rs.)",   "amount",            _fmt_inr,        "R"),
     ("Paid (Rs.)",     "paid",              _fmt_inr,        "R"),
     ("Balance (Rs.)",  "balance",           _fmt_inr,        "R"),
@@ -3076,17 +3361,11 @@ def _build_excel(title: str, columns: list, rows: list) -> io.BytesIO:
     ws["A2"].alignment = Alignment(horizontal="center", vertical="center")
     ws.row_dimensions[2].height = 20
 
-    # Row 3: Generated on
-    ws.cell(row=3, column=1, value=f"Generated: {datetime.now().strftime('%d %b %Y, %I:%M %p')}     Total rows: {len(rows)}")
-    ws.merge_cells(start_row=3, start_column=1, end_row=3, end_column=ncols)
-    ws["A3"].font      = Font(italic=True, color="475569", size=9)
-    ws["A3"].alignment = Alignment(horizontal="right")
-
-    # Row 4: Column headers
+    # Row 3: Column headers
     head_fill = PatternFill("solid", fgColor="E2E8F0")
     head_font = Font(bold=True, color="0F172A", size=10)
     thin = Side(border_style="thin", color="CBD5E1")
-    header_row_idx = 4
+    header_row_idx = 3
     for i, h in enumerate(headers, start=1):
         cell = ws.cell(row=header_row_idx, column=i, value=h)
         cell.font = head_font
@@ -3100,18 +3379,37 @@ def _build_excel(title: str, columns: list, rows: list) -> io.BytesIO:
     zebra_fill = PatternFill("solid", fgColor=ZEBRA_HEX.lstrip("#"))
     for ridx, r in enumerate(rows, start=header_row_idx + 1):
         for i, (_, key, fmt, *_rest) in enumerate(columns, start=1):
-            cell = ws.cell(row=ridx, column=i, value=fmt(r.get(key)))
+            if fmt is _fmt_inr:
+                # Amounts go in as numbers (so the sheet can be summed/filtered), shown to 2 decimals.
+                cell = ws.cell(row=ridx, column=i, value=round(float(r.get(key) or 0), 2))
+                cell.number_format = '#,##0.00'
+            else:
+                cell = ws.cell(row=ridx, column=i, value=fmt(r.get(key)))
             cell.font = body_font
             cell.alignment = Alignment(horizontal={"L": "left", "R": "right", "C": "center"}[aligns[i - 1]], vertical="center")
             cell.border = Border(top=thin, bottom=thin, left=thin, right=thin)
             if ridx % 2 == 0:
                 cell.fill = zebra_fill
 
+    # Totals row under the data, one sum per amount column.
+    total_row = header_row_idx + 1 + len(rows)
+    for i, (_, key, fmt, *_rest) in enumerate(columns, start=1):
+        cell = ws.cell(row=total_row, column=i)
+        if i == 1:
+            cell.value = "TOTAL"
+        elif fmt is _fmt_inr:
+            cell.value = round(sum(float(r.get(key) or 0) for r in rows), 2)
+            cell.number_format = '#,##0.00'
+        cell.font = Font(bold=True, size=10, color="0F172A")
+        cell.fill = PatternFill("solid", fgColor="E2E8F0")
+        cell.border = Border(top=thin, bottom=thin, left=thin, right=thin)
+        cell.alignment = Alignment(horizontal={"L": "left", "R": "right", "C": "center"}[aligns[i - 1]], vertical="center")
+
     # Column widths — measured from data, capped
     for i in range(1, ncols + 1):
         col_letter = ws.cell(row=header_row_idx, column=i).column_letter
         max_len = len(str(headers[i - 1]))
-        for ridx in range(header_row_idx + 1, header_row_idx + 1 + len(rows)):
+        for ridx in range(header_row_idx + 1, header_row_idx + 2 + len(rows)):
             v = ws.cell(row=ridx, column=i).value
             if v is not None:
                 max_len = max(max_len, len(str(v)))
@@ -3134,6 +3432,7 @@ def _build_pdf(title: str, columns: list, rows: list) -> io.BytesIO:
 
     total_rows = len(rows)
     truncated = total_rows > PDF_ROW_CAP
+    all_rows = rows
     rows = rows[:PDF_ROW_CAP] if truncated else rows
 
     buf = io.BytesIO()
@@ -3165,22 +3464,22 @@ def _build_pdf(title: str, columns: list, rows: list) -> io.BytesIO:
         alignment=TA_CENTER, fontSize=7, textColor=colors.HexColor("#94a3b8"),
     )
 
-    meta_text = (
-        f"Generated: {datetime.now().strftime('%d %b %Y, %I:%M %p')}  ·  "
-        f"Showing {len(rows)} of {total_rows} rows" if truncated else
-        f"Generated: {datetime.now().strftime('%d %b %Y, %I:%M %p')}  ·  Total rows: {total_rows}"
-    )
-
     elements = [
         Paragraph(SCHOOL_NAME, school_style),
         Paragraph(title, title_style),
-        Paragraph(meta_text, meta_style),
     ]
+    if truncated:
+        elements.append(Paragraph(f"Showing {len(rows)} of {total_rows} rows; the TOTAL row covers all {total_rows}.", meta_style))
 
     # Build the data grid
     data = [[c[0] for c in columns]]
     for r in rows:
         data.append([fmt(r.get(key)) for (_, key, fmt, *_rest) in columns])
+    # Totals row over every matching row, so it stays correct even when the listing is capped.
+    data.append([
+        "TOTAL" if i == 0 else (_fmt_inr(sum(float(r.get(key) or 0) for r in all_rows)) if fmt is _fmt_inr else "")
+        for i, (_, key, fmt, *_rest) in enumerate(columns)
+    ])
 
     # Column-level alignment for the table
     align_map = {"L": "LEFT", "R": "RIGHT", "C": "CENTER"}
@@ -3196,13 +3495,56 @@ def _build_pdf(title: str, columns: list, rows: list) -> io.BytesIO:
         ("RIGHTPADDING", (0, 0), (-1, -1), 4),
         ("TOPPADDING",   (0, 0), (-1, -1), 4),
         ("BOTTOMPADDING",(0, 0), (-1, -1), 4),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor(ZEBRA_HEX)]),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, colors.HexColor(ZEBRA_HEX)]),
+        ("BACKGROUND",   (0, -1), (-1, -1), colors.HexColor("#E2E8F0")),
+        ("FONTNAME",     (0, -1), (-1, -1), _PDF_FONT_BOLD),
     ]
     for col_idx, c in enumerate(columns):
         align = c[3] if len(c) > 3 else "L"
         style_cmds.append(("ALIGN", (col_idx, 0), (col_idx, -1), align_map[align]))
 
-    tbl = Table(data, repeatRows=1)
+    # Fit the table to the page: size each column to its content (long text wraps) and scale down if the
+    # columns together are wider than the printable width, so no column is ever cut off at the page edge.
+    from xml.sax.saxutils import escape as _xml_escape
+    align_enum = {"L": TA_LEFT, "R": TA_RIGHT, "C": TA_CENTER}
+    last_idx = len(data) - 1
+
+    def _para(text, col_idx, size, font, color):
+        c = columns[col_idx]
+        st = ParagraphStyle(f"cell{col_idx}-{size}-{font}", fontName=font, fontSize=size, leading=size + 2,
+                            alignment=align_enum[c[3] if len(c) > 3 else "L"], textColor=color)
+        return Paragraph(_xml_escape(str(text)), st)
+
+    natural = []
+    for ci in range(len(columns)):
+        w = _pdfmetrics.stringWidth(str(data[0][ci]), _PDF_FONT_BOLD, 8.5)
+        for ri, row in enumerate(data[1:], start=1):
+            font = _PDF_FONT_BOLD if ri == last_idx else _PDF_FONT_REG
+            w = max(w, _pdfmetrics.stringWidth(str(row[ci]), font, 7.5))
+        natural.append(w + 12)
+    # Short columns (ids, dates, amounts) keep their full width; only long text columns may shrink and wrap.
+    LONG = 110
+    fixed = [w for w in natural if w <= LONG]
+    flex_idx = [i for i, w in enumerate(natural) if w > LONG]
+    if sum(natural) <= doc.width or not flex_idx:
+        col_widths = [w * min(1.0, doc.width / sum(natural)) for w in natural]
+    else:
+        room = max(doc.width - sum(fixed), 60 * len(flex_idx))
+        flex_total = sum(natural[i] for i in flex_idx)
+        col_widths = [natural[i] if natural[i] <= LONG else max(60, natural[i] * room / flex_total) for i in range(len(natural))]
+        if sum(col_widths) > doc.width:
+            col_widths = [w * doc.width / sum(col_widths) for w in col_widths]
+
+    grid = []
+    for ri, row in enumerate(data):
+        if ri == 0:
+            grid.append([_para(v, ci, 8.5, _PDF_FONT_BOLD, colors.HexColor(HEADER_FG)) for ci, v in enumerate(row)])
+        elif ri == last_idx:
+            grid.append([_para(v, ci, 7.5, _PDF_FONT_BOLD, colors.black) for ci, v in enumerate(row)])
+        else:
+            grid.append([_para(v, ci, 7.5, _PDF_FONT_REG, colors.black) for ci, v in enumerate(row)])
+
+    tbl = Table(grid, colWidths=col_widths, repeatRows=1)
     tbl.setStyle(TableStyle(style_cmds))
     elements.append(tbl)
 
@@ -3234,13 +3576,15 @@ async def export_collection_excel(
     fee_month: Optional[str] = None,
     payment_method: Optional[str] = None,
     student_id: Optional[str] = None,
+    academic_year: Optional[str] = None,
 ):
-    await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
+    user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
+    academic_year = await enforce_session_scope(user, request, academic_year, admin_all_sessions=True)
     rows = await _collect_report_rows(
         duration=duration, start_date=start_date, end_date=end_date,
         class_name=class_name, section=section, fee_type=fee_type,
         fee_component=fee_component, fee_month=fee_month,
-        payment_method=payment_method, student_id=student_id,
+        payment_method=payment_method, student_id=student_id, academic_year=academic_year,
     )
     buf = _build_excel("Fees Collection Report", COLLECTION_EXPORT_COLUMNS, rows)
     filename = f"fees-collection-{_today_str()}.xlsx"
@@ -3264,13 +3608,15 @@ async def export_collection_pdf(
     fee_month: Optional[str] = None,
     payment_method: Optional[str] = None,
     student_id: Optional[str] = None,
+    academic_year: Optional[str] = None,
 ):
-    await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
+    user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
+    academic_year = await enforce_session_scope(user, request, academic_year, admin_all_sessions=True)
     rows = await _collect_report_rows(
         duration=duration, start_date=start_date, end_date=end_date,
         class_name=class_name, section=section, fee_type=fee_type,
         fee_component=fee_component, fee_month=fee_month,
-        payment_method=payment_method, student_id=student_id,
+        payment_method=payment_method, student_id=student_id, academic_year=academic_year,
     )
     buf = _build_pdf("Fees Collection Report", COLLECTION_EXPORT_COLUMNS, rows)
     filename = f"fees-collection-{_today_str()}.pdf"
@@ -3294,6 +3640,7 @@ async def export_due_excel(
     end_date: Optional[str] = None,
     student_id: Optional[str] = None,
     academic_year: Optional[str] = None,
+    student_status: str = "active",
 ):
     await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
     rows = await _due_report_rows(
@@ -3301,7 +3648,7 @@ async def export_due_excel(
         fee_component=fee_component, fee_month=fee_month,
         as_of_date=as_of_date, duration=duration,
         start_date=start_date, end_date=end_date,
-        student_id=student_id, academic_year=academic_year,
+        student_id=student_id, academic_year=academic_year, student_status=student_status,
     )
     buf = _build_excel("Due Fees Report", DUE_EXPORT_COLUMNS, rows)
     filename = f"fees-due-{_today_str()}.xlsx"
@@ -3326,6 +3673,7 @@ async def export_due_pdf(
     end_date: Optional[str] = None,
     student_id: Optional[str] = None,
     academic_year: Optional[str] = None,
+    student_status: str = "active",
 ):
     await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
     rows = await _due_report_rows(
@@ -3333,7 +3681,7 @@ async def export_due_pdf(
         fee_component=fee_component, fee_month=fee_month,
         as_of_date=as_of_date, duration=duration,
         start_date=start_date, end_date=end_date,
-        student_id=student_id, academic_year=academic_year,
+        student_id=student_id, academic_year=academic_year, student_status=student_status,
     )
     buf = _build_pdf("Due Fees Report", DUE_EXPORT_COLUMNS, rows)
     filename = f"fees-due-{_today_str()}.pdf"
@@ -3341,3 +3689,448 @@ async def export_due_pdf(
         buf, media_type="application/pdf",
         headers={"Content-Disposition": f"attachment; filename={filename}"},
     )
+
+
+# ── Paid Fees / Sibling Discount / Other Discount reports ────────────────────────────────────────────────
+# Shown as extra tabs beside Fees Collection and Due Fees. Each has a JSON, Excel and PDF endpoint
+# (Admin and Accountant) and shares the filters of the existing reports.
+
+_SIBLING_DISCOUNT_RE = re.compile(r"sibling discount\s*\(rs\.?\s*([\d,]+(?:\.\d+)?)\)", re.I)
+
+
+def _split_concession(entry: dict):
+    """(sibling_amount, other_amount, other_reason) for one fee entry.
+
+    Sibling discounts and admin concessions share the entry's `concession_amount` / `concession_reason`; a
+    stacked entry reads "Sibling discount (Rs.300) + Scholarship". The sibling part is read from the reason, so the
+    two reports never count the same rupee twice.
+    """
+    total = round(float(entry.get("concession_amount") or 0), 2)
+    if total <= 0:
+        return 0.0, 0.0, ""
+    reason = (entry.get("concession_reason") or "").strip()
+    m = _SIBLING_DISCOUNT_RE.search(reason)
+    if m:
+        sibling = min(total, float(m.group(1).replace(",", "")))
+    elif "sibling" in reason.lower():
+        sibling = total          # sibling reason without an amount: the whole concession
+    else:
+        sibling = 0.0
+    other_reason = _SIBLING_DISCOUNT_RE.sub("", reason)
+    other_reason = re.sub(r"^[\s+]+|[\s+]+$", "", other_reason)
+    if other_reason.lower().startswith("sibling"):
+        other_reason = ""
+    other = round(total - sibling, 2)
+    if entry.get("concession_category_sibling") and other > 0:
+        # an admin concession filed under a "counts as sibling" category is reported with the sibling discounts
+        sibling, other = round(sibling + other, 2), 0.0
+    return round(sibling, 2), other, other_reason
+
+
+def _applied_on(entry: dict):
+    """(date, basis) a concession was put on a fee entry.
+
+    New concessions carry `concession_applied_at`. Older entries do not: for those the only stored timestamp is when the
+    fee entry itself was created (at admission for a sibling discount), reported as basis "fee created"."""
+    at = entry.get("concession_applied_at")
+    if at:
+        return str(at)[:10], "recorded"
+    created = entry.get("created_at")
+    return (str(created)[:10], "fee created") if created else ("", "")
+
+
+def _rpt_norm(v: Optional[str]) -> str:
+    if not v:
+        return ""
+    s = str(v).strip().lower()
+    return s[6:].strip() if s.startswith("class ") else s
+
+
+def _rpt_class_section(s: dict) -> str:
+    return f"{s.get('class_name', '')}{(' (' + s.get('section') + ')') if s.get('section') else ''}"
+
+
+def _rpt_student_ok(s: dict, class_name, section) -> bool:
+    if class_name and _rpt_norm(s.get("class_name")) != _rpt_norm(class_name):
+        return False
+    if section and _rpt_norm(s.get("section")) != _rpt_norm(section):
+        return False
+    return True
+
+
+_REPORT_STUDENT_FIELDS = {"_id": 0, "student_id": 1, "first_name": 1, "last_name": 1, "class_name": 1, "section": 1,
+                          "admission_number": 1, "parent_id": 1, "parent_email": 1, "sibling_student_id": 1}
+
+
+def _payment_date_query(duration, start_date, end_date) -> dict:
+    if duration == "all_time":
+        return {}
+    range_start, range_end = _duration_range(duration, start_date, end_date)
+    try:
+        from datetime import timedelta as _td
+        end_excl = (datetime.strptime(range_end, "%Y-%m-%d").date() + _td(days=1)).isoformat()
+    except Exception:
+        end_excl = range_end + "T99"
+    return {"payment_date": {"$gte": range_start, "$lt": end_excl}}
+
+
+def _payment_mode_text(p: dict) -> str:
+    label = _payment_mode_label(p.get("payment_method"))
+    parts = _split_parts(p.get("split_payments"))
+    if parts:
+        label += " (" + " + ".join(f"{lbl} {amt:,.2f}" for lbl, amt in parts) + ")"
+    return label
+
+
+def _category_label(e: dict) -> str:
+    comp = e.get("fee_component")
+    if comp and comp in _COMPONENT_LABELS:
+        return _COMPONENT_LABELS[comp]
+    return (comp or e.get("fee_type") or "Fees").replace("_", " ").title()
+
+
+async def _paid_report_rows(duration="all_time", start_date=None, end_date=None, class_name=None, section=None,
+                            fee_component=None, fee_month=None, payment_method=None, student_id=None,
+                            academic_year=None, **_ignored) -> list:
+    """Paid Fees: one row per fee head settled by a payment, so every receipt can be traced line by line."""
+    pay_query: dict = _payment_date_query(duration, start_date, end_date)
+    if academic_year:
+        pay_query["academic_year"] = academic_year
+    if payment_method:
+        pay_query["payment_method"] = {"$regex": f"^{re.escape(payment_method)}$", "$options": "i"}
+    if student_id:
+        pay_query["student_id"] = student_id
+    payments = await db.fee_payments.find(pay_query, {"_id": 0}).sort("payment_date", -1).to_list(50000)
+    if not payments:
+        return []
+
+    ids = list({i for p in payments for i in (p.get("installment_ids") or []) if i})
+    entries = await db.student_ledger.find({"ledger_id": {"$in": ids}}, {"_id": 0}).to_list(200000) if ids else []
+    by_id = {e["ledger_id"]: e for e in entries}
+    students = await db.students.find({"student_id": {"$in": list({p["student_id"] for p in payments})}},
+                                      _REPORT_STUDENT_FIELDS).to_list(50000)
+    smap = {s["student_id"]: s for s in students}
+
+    rows = []
+    for p in payments:
+        s = smap.get(p["student_id"]) or {}
+        if not _rpt_student_ok(s, class_name, section):
+            continue
+        linked = [by_id[i] for i in (p.get("installment_ids") or []) if i in by_id]
+        if fee_component:
+            linked = [e for e in linked if e.get("fee_component") == fee_component]
+        if fee_month:
+            linked = [e for e in linked if (e.get("due_date") or "")[5:7] == fee_month]
+        if (fee_component or fee_month) and not linked:
+            continue
+        base = {
+            "payment_id": p.get("payment_id"),
+            "admission_number": s.get("admission_number", ""),
+            "student_name": f"{s.get('first_name', '')} {s.get('last_name', '')}".strip(),
+            "class_section": _rpt_class_section(s),
+            "receipt_number": p.get("receipt_number", ""),
+            "payment_date": str(p.get("payment_date", ""))[:10],
+            "payment_mode": _payment_mode_text(p),
+        }
+        if not linked:
+            rows.append({**base, "fee_head": "Fees", "paid_amount": round(float(p.get("amount", 0)), 2),
+                         "discount_amount": 0.0, "discount_reason": ""})
+            continue
+        for e in sorted(linked, key=lambda x: x.get("due_date") or ""):
+            allocs = e.get("payment_allocations") or []
+            # A discount belongs to the fee, not to each instalment: show it once, on the first payment.
+            first_payment = (allocs[0].get("payment_id") if allocs else None)
+            shows_discount = first_payment in (None, p.get("payment_id"))
+            rows.append({
+                **base,
+                "fee_head": (e.get("description") or _category_label(e)).replace(" (seeded due)", ""),
+                "paid_amount": _collected_by_payment(e, p.get("payment_id")),
+                "discount_amount": round(float(e.get("concession_amount") or 0), 2) if shows_discount else 0.0,
+                "discount_reason": (e.get("concession_reason") or "") if shows_discount else "",
+            })
+    return rows
+
+
+async def _sibling_report_rows(duration="all_time", start_date=None, end_date=None, class_name=None, section=None,
+                               student_id=None, academic_year=None, **_ignored) -> list:
+    """Sibling Discount: one row per student, from the sibling discount on their fee entries.
+
+    The date range applies to the date the discount was applied (see `_applied_on`); an entry with no recorded
+    application date falls back to when the fee entry was created, and the row says so."""
+    q: dict = {"concession_amount": {"$gt": 0},
+               "$or": [{"concession_reason": {"$regex": "sibling", "$options": "i"}}, {"concession_category_sibling": True}]}
+    if academic_year:
+        q["academic_year"] = academic_year
+    if student_id:
+        q["student_id"] = student_id
+    entries = await db.student_ledger.find(q, {"_id": 0}).to_list(200000)
+    if duration != "all_time":
+        rs, re_ = _duration_range(duration, start_date, end_date)
+        entries = [e for e in entries if (lambda d: d and rs <= d <= re_)(_applied_on(e)[0])]
+    if not entries:
+        return []
+    students = await db.students.find({"student_id": {"$in": list({e["student_id"] for e in entries})}},
+                                      _REPORT_STUDENT_FIELDS).to_list(50000)
+    smap = {s["student_id"]: s for s in students}
+
+    # Siblings: the recorded sibling when there is one, otherwise the other students on the same parent.
+    parent_ids = list({s["parent_id"] for s in students if s.get("parent_id")})
+    parent_emails = list({s["parent_email"] for s in students if s.get("parent_email")})
+    sibling_ids = list({s["sibling_student_id"] for s in students if s.get("sibling_student_id")})
+    or_q = [{"parent_id": {"$in": parent_ids}}] if parent_ids else []
+    or_q += [{"parent_email": {"$in": parent_emails}}] if parent_emails else []
+    or_q += [{"student_id": {"$in": sibling_ids}}] if sibling_ids else []
+    pool = await db.students.find({"$or": or_q}, _REPORT_STUDENT_FIELDS).to_list(50000) if or_q else []
+    by_sid = {s["student_id"]: s for s in pool}
+
+    def siblings_of(s: dict) -> list:
+        if s.get("sibling_student_id") and s["sibling_student_id"] in by_sid:
+            return [by_sid[s["sibling_student_id"]]]
+        out = []
+        for o in pool:
+            if o["student_id"] == s["student_id"]:
+                continue
+            if (s.get("parent_id") and o.get("parent_id") == s["parent_id"]) or \
+               (s.get("parent_email") and o.get("parent_email") == s["parent_email"]):
+                out.append(o)
+        return out
+
+    per: dict = {}
+    for e in entries:
+        s = smap.get(e["student_id"])
+        if not s or not _rpt_student_ok(s, class_name, section):
+            continue
+        sibling_amt, _other, _r = _split_concession(e)
+        if sibling_amt <= 0:
+            continue
+        row = per.setdefault(e["student_id"], {
+            "admission_number": s.get("admission_number", ""),
+            "student_name": f"{s.get('first_name', '')} {s.get('last_name', '')}".strip(),
+            "class_section": _rpt_class_section(s),
+            "sibling_details": "; ".join(
+                f"{o.get('first_name', '')} {o.get('last_name', '')}".strip()
+                + f" ({o.get('admission_number', '')}, {_rpt_class_section(o)})" for o in siblings_of(s)) or "—",
+            "admission_discount": 0.0, "tuition_discount": 0.0, "other_discount": 0.0, "total_sibling_discount": 0.0,
+            "applied_date": "", "date_basis": "recorded",
+        })
+        d, basis = _applied_on(e)
+        if d and (not row["applied_date"] or d < row["applied_date"]):
+            row["applied_date"] = d
+        if basis != "recorded":
+            row["date_basis"] = basis
+        comp = e.get("fee_component")
+        key = "admission_discount" if comp == "admission" else "tuition_discount" if comp == "tuition" else "other_discount"
+        row[key] += sibling_amt
+        row["total_sibling_discount"] += sibling_amt
+    rows = list(per.values())
+    for r in rows:
+        for k in ("admission_discount", "tuition_discount", "other_discount", "total_sibling_discount"):
+            r[k] = round(r[k], 2)
+    rows.sort(key=lambda r: r["student_name"])
+    return rows
+
+
+async def _other_discount_rows(duration="all_time", start_date=None, end_date=None, class_name=None, section=None,
+                               student_id=None, academic_year=None, category=None, **_ignored) -> list:
+    """Other Discount: admin concessions (everything except the sibling discount), one row per student, reason and category.
+
+    The date range applies to the date the concession was applied: stored on the fee entry for new concessions, and read
+    from the concession's audit log for older ones. Who applied it comes from the audit log."""
+    q: dict = {"concession_amount": {"$gt": 0}}
+    if academic_year:
+        q["academic_year"] = academic_year
+    if student_id:
+        q["student_id"] = student_id
+    entries = await db.student_ledger.find(q, {"_id": 0}).to_list(200000)
+    groups: dict = {}
+    for e in entries:
+        _sib, other, reason = _split_concession(e)
+        if other <= 0:
+            continue
+        cat_name = (e.get("concession_category") or "").strip()
+        g = groups.setdefault((e["student_id"], reason or "Concession", cat_name), {"amount": 0.0, "entries": 0, "applied": ""})
+        g["amount"] += other
+        g["entries"] += 1
+        at = e.get("concession_applied_at")
+        if at and (not g["applied"] or str(at)[:10] < g["applied"]):
+            g["applied"] = str(at)[:10]
+    if not groups:
+        return []
+    if category:
+        want = "" if category.strip().lower() in ("none", "uncategorised", "not categorised") else category.strip().lower()
+        groups = {k: v for k, v in groups.items() if k[2].lower() == want}
+        if not groups:
+            return []
+    sids = list({k[0] for k in groups})
+    students = await db.students.find({"student_id": {"$in": sids}}, _REPORT_STUDENT_FIELDS).to_list(50000)
+    smap = {s["student_id"]: s for s in students}
+    logs = await db.audit_logs.find({"entity_type": "concession", "action": "apply_concession", "entity_id": {"$in": sids}},
+                                    {"_id": 0}).sort("created_at", -1).to_list(50000)
+    logs_by_student: dict = {}
+    for lg in logs:
+        logs_by_student.setdefault(lg["entity_id"], []).append(lg)
+
+    rs = re_ = None
+    if duration != "all_time":
+        rs, re_ = _duration_range(duration, start_date, end_date)
+
+    rows = []
+    for (sid, reason, cat_name), g in groups.items():
+        s = smap.get(sid)
+        if not s or not _rpt_student_ok(s, class_name, section):
+            continue
+        cands = logs_by_student.get(sid, [])
+        log = next((x for x in cands if (x.get("changes", {}).get("reason") or "").strip().lower() == reason.lower()),
+                   cands[0] if cands else None)
+        applied_date = g["applied"] or (str(log.get("created_at", ""))[:10] if log else "")
+        if rs and not (applied_date and rs <= applied_date <= re_):
+            continue          # date filter: only concessions with a known application date inside the range
+        pct = (log or {}).get("changes", {}).get("percent")
+        rows.append({
+            "admission_number": s.get("admission_number", ""),
+            "student_name": f"{s.get('first_name', '')} {s.get('last_name', '')}".strip(),
+            "class_section": _rpt_class_section(s),
+            "category": cat_name or "Not categorised",
+            "rate": f"{float(pct):g}%" if pct not in (None, "") else "—",
+            "amount": round(g["amount"], 2),
+            "reason": reason,
+            "applied_by": (log or {}).get("performed_by_name") or (log or {}).get("performed_by") or "—",
+            "applied_date": applied_date,
+        })
+    rows.sort(key=lambda r: (r["student_name"], r["reason"]))
+    return rows
+
+
+PAID_EXPORT_COLUMNS = [
+    ("Admission No",    "admission_number", _fmt_str,  "L"),
+    ("Student Name",    "student_name",     _fmt_str,  "L"),
+    ("Class (Section)", "class_section",    _fmt_str,  "L"),
+    ("Fee Head",        "fee_head",         _fmt_str,  "L"),
+    ("Receipt No",      "receipt_number",   _fmt_str,  "L"),
+    ("Payment Date",    "payment_date",     _fmt_date, "C"),
+    ("Mode",            "payment_mode",     _fmt_str,  "L"),
+    ("Paid (Rs.)",      "paid_amount",      _fmt_inr,  "R"),
+    ("Discount (Rs.)",  "discount_amount",  _fmt_inr,  "R"),
+    ("Discount Reason", "discount_reason",  _fmt_str,  "L"),
+]
+SIBLING_EXPORT_COLUMNS = [
+    ("Admission No",              "admission_number",       _fmt_str, "L"),
+    ("Student Name",              "student_name",           _fmt_str, "L"),
+    ("Class (Section)",           "class_section",          _fmt_str, "L"),
+    ("Sibling Details",           "sibling_details",        _fmt_str, "L"),
+    ("Admission Disc. (Rs.)",     "admission_discount",     _fmt_inr, "R"),
+    ("Tuition Disc. (Rs.)",       "tuition_discount",       _fmt_inr, "R"),
+    ("Other Fees Disc. (Rs.)",    "other_discount",         _fmt_inr, "R"),
+    ("Total Sibling Disc. (Rs.)", "total_sibling_discount", _fmt_inr, "R"),
+    ("Applied Date",              "applied_date",           _fmt_date, "C"),
+]
+OTHER_EXPORT_COLUMNS = [
+    ("Admission No",    "admission_number", _fmt_str,  "L"),
+    ("Student Name",    "student_name",     _fmt_str,  "L"),
+    ("Class (Section)", "class_section",    _fmt_str,  "L"),
+    ("Category",        "category",         _fmt_str,  "L"),
+    ("Rate",            "rate",             _fmt_str,  "C"),
+    ("Amount (Rs.)",    "amount",           _fmt_inr,  "R"),
+    ("Reason",          "reason",           _fmt_str,  "L"),
+    ("Applied By",      "applied_by",       _fmt_str,  "L"),
+    ("Applied Date",    "applied_date",     _fmt_date, "C"),
+]
+
+
+def _add_report_routes(slug: str, title: str, columns: list, rows_fn, file_prefix: str, title_fn=None):
+    """JSON + Excel + PDF endpoints for one report, all sharing the same query parameters."""
+    async def _rows(request: Request, params: dict):
+        user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
+        params["academic_year"] = await enforce_session_scope(user, request, params.get("academic_year"), admin_all_sessions=True)
+        return await rows_fn(**params)
+
+    async def json_ep(request: Request, duration: str = "all_time", start_date: Optional[str] = None,
+                      end_date: Optional[str] = None, class_name: Optional[str] = None, section: Optional[str] = None,
+                      fee_component: Optional[str] = None, fee_month: Optional[str] = None,
+                      payment_method: Optional[str] = None, student_id: Optional[str] = None,
+                      academic_year: Optional[str] = None, category: Optional[str] = None, student_status: str = "active", balance: str = "owing", as_of_date: Optional[str] = None, status: Optional[str] = None, designation: Optional[str] = None):
+        return await _rows(request, dict(duration=duration, start_date=start_date, end_date=end_date, class_name=class_name,
+                                         section=section, fee_component=fee_component, fee_month=fee_month,
+                                         payment_method=payment_method, student_id=student_id, academic_year=academic_year,
+                                         category=category, student_status=student_status, balance=balance,
+                                         as_of_date=as_of_date, status=status, designation=designation))
+
+    async def excel_ep(request: Request, duration: str = "all_time", start_date: Optional[str] = None,
+                       end_date: Optional[str] = None, class_name: Optional[str] = None, section: Optional[str] = None,
+                       fee_component: Optional[str] = None, fee_month: Optional[str] = None,
+                       payment_method: Optional[str] = None, student_id: Optional[str] = None,
+                       academic_year: Optional[str] = None, category: Optional[str] = None, student_status: str = "active", balance: str = "owing", as_of_date: Optional[str] = None, status: Optional[str] = None, designation: Optional[str] = None):
+        rows = await _rows(request, dict(duration=duration, start_date=start_date, end_date=end_date, class_name=class_name,
+                                         section=section, fee_component=fee_component, fee_month=fee_month,
+                                         payment_method=payment_method, student_id=student_id, academic_year=academic_year,
+                                         category=category, student_status=student_status, balance=balance,
+                                         as_of_date=as_of_date, status=status, designation=designation))
+        return StreamingResponse(
+            _build_excel(title_fn(title, rows) if title_fn else title, columns, rows),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f"attachment; filename={file_prefix}-{_today_str()}.xlsx"})
+
+    async def pdf_ep(request: Request, duration: str = "all_time", start_date: Optional[str] = None,
+                     end_date: Optional[str] = None, class_name: Optional[str] = None, section: Optional[str] = None,
+                     fee_component: Optional[str] = None, fee_month: Optional[str] = None,
+                     payment_method: Optional[str] = None, student_id: Optional[str] = None,
+                     academic_year: Optional[str] = None, category: Optional[str] = None, student_status: str = "active", balance: str = "owing", as_of_date: Optional[str] = None, status: Optional[str] = None, designation: Optional[str] = None):
+        rows = await _rows(request, dict(duration=duration, start_date=start_date, end_date=end_date, class_name=class_name,
+                                         section=section, fee_component=fee_component, fee_month=fee_month,
+                                         payment_method=payment_method, student_id=student_id, academic_year=academic_year,
+                                         category=category, student_status=student_status, balance=balance,
+                                         as_of_date=as_of_date, status=status, designation=designation))
+        return StreamingResponse(
+            _build_pdf(title_fn(title, rows) if title_fn else title, columns, rows), media_type="application/pdf",
+            headers={"Content-Disposition": f"attachment; filename={file_prefix}-{_today_str()}.pdf"})
+
+    router.add_api_route(f"/fees/reports/{slug}", json_ep, methods=["GET"], name=f"report_{slug}")
+    router.add_api_route(f"/fees/reports/{slug}/excel", excel_ep, methods=["GET"], name=f"report_{slug}_excel")
+    router.add_api_route(f"/fees/reports/{slug}/pdf", pdf_ep, methods=["GET"], name=f"report_{slug}_pdf")
+
+
+
+from routes import fees_reports_extra as _fees_reports_extra  # noqa: E402,F401  (registers the extra report routes on import)
+
+
+# ── Daily fine: settings and waiver ──────────────────────────────────────────────────────────────
+
+@router.post("/fees/fine/waive")
+async def waive_fine(request: Request):
+    """Admin only. Waive all or part of the fine on one fee; a reason is mandatory."""
+    user = await require_roles(UserRole.ADMIN)(request)
+    body = await request.json()
+    ledger_id = body.get("ledger_id")
+    reason = (body.get("reason") or "").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="Enter a reason for waiving the fine.")
+    entry = await db.student_ledger.find_one({"ledger_id": ledger_id}, {"_id": 0})
+    if not entry:
+        raise HTTPException(status_code=404, detail="Fee entry not found")
+    current_fine = float(entry.get("late_fee_applied", 0) or 0)
+    if current_fine <= 0:
+        raise HTTPException(status_code=400, detail="This fee has no fine to waive.")
+    try:
+        amount = float(body["amount"]) if body.get("amount") not in (None, "") else current_fine
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Enter the amount to waive as a number.")
+    if amount <= 0 or amount > current_fine + 0.005:
+        raise HTTPException(status_code=400, detail=f"Enter an amount between 0 and the current fine (Rs.{current_fine:.2f}).")
+    amount = min(amount, current_fine)
+    accrued = float(entry.get("fine_accrued", current_fine) or 0)
+    waived = round(float(entry.get("fine_waived", 0) or 0) + amount, 2)
+    fine = round(max(accrued - waived, 0), 2)
+    net = round(float(entry["gross_amount"]) - float(entry.get("concession_amount", 0) or 0) + fine, 2)
+    paid = float(entry.get("amount_paid", 0) or 0)
+    remaining = round(net - paid, 2)
+    upd = {"fine_accrued": accrued, "fine_waived": waived, "late_fee_applied": fine,
+           "net_amount": net, "remaining_balance": max(remaining, 0)}
+    if remaining <= 0.005 and paid > 0:
+        upd["status"] = "paid"
+    waivers = list(entry.get("fine_waivers") or [])
+    waivers.append({"amount": amount, "reason": reason, "by": user.get("email"), "at": now_iso()})
+    upd["fine_waivers"] = waivers
+    await db.student_ledger.update_one({"ledger_id": ledger_id}, {"$set": upd})
+    await create_audit_log("student_ledger", ledger_id, "fine_waiver", {
+        "amount": amount, "reason": reason, "fine_before": current_fine, "fine_after": fine}, user)
+    return {"message": f"Waived Rs.{amount:.2f} of the fine.", "fine": fine, "remaining_balance": max(remaining, 0)}

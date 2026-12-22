@@ -222,6 +222,19 @@ async def create_indexes(db):
         # ── password_resets ───────────────────────────────────────────────────
         db.password_resets.create_index([("token", ASCENDING)], unique=True, sparse=True, background=True),
         db.password_resets.create_index([("expires_at", ASCENDING)], expireAfterSeconds=0, background=True),
+        # income / expense entries and their groups
+        db.finance_entries.create_index([("entry_id", ASCENDING)], unique=True, background=True),
+        db.finance_entries.create_index([("kind", ASCENDING), ("date", ASCENDING)], background=True),
+        db.finance_groups.create_index([("group_id", ASCENDING)], unique=True, background=True),
+        db.finance_groups.create_index([("kind", ASCENDING), ("name_key", ASCENDING)], unique=True, background=True),
+
+        # OTP login: challenges are looked up by id, purged a day after creation; the send log (rate limiting) after 2 hours
+        db.otp_challenges.create_index([("challenge_id", ASCENDING)], unique=True, background=True),
+        db.otp_challenges.create_index([("phone", ASCENDING), ("last_sent_at", ASCENDING)], background=True),
+        db.otp_challenges.create_index([("purge_at", ASCENDING)], expireAfterSeconds=0, background=True),
+        db.otp_send_log.create_index([("phone", ASCENDING), ("at", ASCENDING)], background=True),
+        db.otp_send_log.create_index([("ip", ASCENDING), ("at", ASCENDING)], background=True),
+        db.otp_send_log.create_index([("expires_at", ASCENDING)], expireAfterSeconds=0, background=True),
 
         # ── jti_blocklist (revoked access tokens) ─────────────────────────────
         # Unique on jti to prevent duplicate inserts; TTL removes entries after natural token expiry

@@ -35,6 +35,8 @@ async def lifespan(application):
     import asyncio
     from routes.reports import run_daily_report_scheduler
     report_task = asyncio.create_task(run_daily_report_scheduler())
+    from fine_engine import run_fine_scheduler
+    fine_task = asyncio.create_task(run_fine_scheduler())
     # Run one-time migrations on startup
     try:
         from routes.upgradation import _backfill_from_academic_year, _backfill_streams
@@ -49,6 +51,7 @@ async def lifespan(application):
     logger.info("Startup complete — DB indexes verified, job worker running")
     yield
     report_task.cancel()
+    fine_task.cancel()
     stop_worker()
     client.close()
 
@@ -84,6 +87,8 @@ from routes.admin import router as admin_router
 from routes.pos_payments import router as pos_router
 from routes.voice_notes import router as voice_notes_router
 from routes.account_deletion import router as account_deletion_router
+from routes.transfer_certificates import router as tc_router
+from routes.finance_entries import router as finance_router
 from middleware.rate_limiter import RateLimitMiddleware
 from middleware.rbac import RBACEnforcementMiddleware
 
@@ -94,7 +99,7 @@ for router in [
     syllabus_router, issues_router, classes_router, onboarding_router,
     reports_router, payments_router, notifications_router, utilities_router,
     upgradation_router, settings_router, razorpay_router, payroll_router,
-    admin_router, pos_router, voice_notes_router, account_deletion_router,
+    admin_router, pos_router, voice_notes_router, account_deletion_router, tc_router, finance_router,
 ]:
     app.include_router(router, prefix="/api")
 

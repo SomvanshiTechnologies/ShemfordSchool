@@ -79,7 +79,7 @@ const ModalPortal = ({ children }) => {
 // modules scope their data to it) and edit the active session. DB-backed via
 // the session context (/settings/session). Defaults to the current year.
 const SidebarSessionSelector = () => {
-  const { activeSession, viewSession, availableSessions, setViewSession } = useSession();
+  const { activeSession, viewSession, availableSessions, setViewSession, sessions } = useSession();
   const [pending, setPending] = useState(null);   // session awaiting switch confirmation
   const [showManage, setShowManage] = useState(false);
 
@@ -95,7 +95,12 @@ const SidebarSessionSelector = () => {
   };
 
   // Only the current (writable) year is flagged; previous years show plain.
-  const label = (name) => (name === activeSession ? `${name} (current)` : name);
+  const statusOf = (name) => (sessions || []).find((x) => x.session_name === name)?.status;
+  const label = (name) => {
+    if (name === activeSession) return `${name} (current)`;
+    const st = statusOf(name);
+    return st === 'upcoming' ? `${name} (upcoming)` : st === 'archived' ? `${name} (previous)` : name;
+  };
 
   return (
     <>
@@ -114,6 +119,11 @@ const SidebarSessionSelector = () => {
         </select>
         <ChevronDown className="h-4 w-4 text-slate-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
       </div>
+      {viewSession !== activeSession && (
+        <p className="mx-3 mt-1 text-[10px] leading-snug text-amber-400" data-testid="session-working-note">
+          You are managing records for {viewSession.replace('-', '–')}. The active academic session remains {activeSession.replace('-', '–')} until the new session is activated.
+        </p>
+      )}
       <button
         type="button"
         onClick={() => setShowManage(true)}
@@ -133,8 +143,8 @@ const SidebarSessionSelector = () => {
               <h3 className="text-base font-semibold text-slate-900 mb-1">View {pending}?</h3>
               <p className="text-sm text-slate-500 mb-4">
                 The platform will show <strong>{pending}</strong> data across all modules.
-                {pending !== activeSession && ' This is a previous year, shown for review — new entries are made in the current year. '}
-                The current session ({activeSession}) is unchanged.
+                {pending !== activeSession && ` New admissions and entries you make will go into ${pending}. `}
+                The current session ({activeSession}) is not changed; use Manage Sessions → Activate to change it.
               </p>
               <div className="flex justify-end gap-2">
                 <button onClick={() => setPending(null)} className="px-3 py-2 text-sm rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50">Cancel</button>
@@ -156,19 +166,63 @@ const ManageSessionsModal = ({ onClose }) => {
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
+  const [note, setNote] = useState('');
+  const [copyFees, setCopyFees] = useState(true);            // copy the fee structure into the new session (on by default)
+  const [copyFrom, setCopyFrom] = useState('');
+  const [existing, setExisting] = useState(null);            // {message, counts} when the year already holds records
+  const [del, setDel] = useState(null);                       // {session, usage|null} - delete check / confirmation for one session
+  const [deleting, setDeleting] = useState(false);
 
-  const create = async () => {
-    setBusy(true); setErr('');
-    try { await createSession({ session_name: name.trim() }); setName(''); }
-    catch (e) { setErr(e.response?.data?.detail || 'Failed to create session'); }
-    finally { setBusy(false); }
+  // Delete is only offered for Upcoming / Previous sessions. The server re-checks everything: it refuses the active
+  // session and any session that has linked records, so this is only the friendly front half of that check.
+  const askDelete = async (sess) => {
+    setErr(''); setNote(''); setDel({ session: sess, usage: null });
+    try {
+      const res = await api.get(`/sessions/${sess.session_id}/usage`);
+      setDel({ session: sess, usage: res.data });
+    } catch (e) { setDel(null); setErr(e.response?.data?.detail || 'Could not check this session'); }
+  };
+  const confirmDelete = async () => {
+    setDeleting(true); setErr('');
+    try {
+      const res = await api.delete(`/sessions/${del.session.session_id}`);
+      setNote(res.data.message);
+      setDel(null);
+      await reloadSessions();
+    } catch (e) {
+      const d = e.response?.data?.detail;
+      setDel((cur) => cur && { ...cur, usage: { ...(cur.usage || {}), has_records: true, deletable: false, message: typeof d === 'string' ? d : 'This session cannot be deleted.' } });
+    } finally { setDeleting(false); }
+  };
+  const activeName = (sessions.find((x) => x.is_active) || {}).session_name || '';
+  const sourceSession = copyFrom || activeName;
+
+  const create = async (confirmExisting = false) => {
+    setBusy(true); setErr(''); setNote('');
+    try {
+      const created = await createSession({
+        session_name: name.trim(),
+        copy_fees_from: copyFees ? sourceSession : null,
+        ...(confirmExisting ? { confirm_existing_records: true } : {}),
+      });
+      setName(''); setExisting(null);
+      const c = created?.fee_structure_copy;
+      setNote(c ? `Session created. Fee structure copied from ${c.from}: ${c.copied} class(es) copied${c.skipped_existing ? `, ${c.skipped_existing} already configured and left unchanged` : ''}. Review it under Fee Config.`
+                 : 'Session created. The current session is unchanged.');
+    } catch (e) {
+      const d = e.response?.data?.detail;
+      let parsed = null;
+      if (typeof d === 'string' && d.startsWith('{')) { try { parsed = JSON.parse(d); } catch { parsed = null; } }
+      if (parsed?.code === 'SESSION_HAS_RECORDS') setExisting(parsed);
+      else setErr(typeof d === 'string' ? d : 'Failed to create session');
+    } finally { setBusy(false); }
   };
   const act = async (fn) => { setBusy(true); setErr(''); try { await fn(); } catch (e) { setErr(e.response?.data?.detail || 'Action failed'); } finally { setBusy(false); } };
 
   const badge = (st) => {
     const map = {
-      active: { cls: 'bg-emerald-100 text-emerald-700', text: 'Current' },
-      archived: { cls: 'bg-slate-200 text-slate-600', text: 'Previous Year' },
+      active: { cls: 'bg-emerald-100 text-emerald-700', text: 'Active' },
+      archived: { cls: 'bg-slate-200 text-slate-600', text: 'Previous' },
       upcoming: { cls: 'bg-blue-100 text-blue-700', text: 'Upcoming' },
     };
     const b = map[st] || { cls: 'bg-slate-100 text-slate-500', text: st };
@@ -189,8 +243,46 @@ const ManageSessionsModal = ({ onClose }) => {
           <div className="flex items-center gap-2 mt-1">
             <input value={name} onChange={e => setName(e.target.value)} placeholder="YYYY-YYYY (e.g. 2026-2027)"
               className="flex-1 h-9 px-3 text-sm rounded-lg border border-slate-200 focus:outline-none focus:ring-2 focus:ring-orange-100" />
-            <Button size="sm" className="h-9 bg-slate-900 text-white text-xs" disabled={busy || !name.trim()} onClick={create}>Create</Button>
+            <Button size="sm" className="h-9 bg-slate-900 text-white text-xs" disabled={busy || !name.trim()} onClick={() => create(false)} data-testid="session-create-btn">Create</Button>
           </div>
+          <label className="flex items-center gap-2 mt-2 text-xs text-slate-600">
+            <input type="checkbox" checked={copyFees} onChange={(e) => setCopyFees(e.target.checked)} data-testid="session-copy-fees" />
+            Copy the fee structure from
+            <select value={sourceSession} onChange={(e) => setCopyFrom(e.target.value)} disabled={!copyFees}
+              className="h-7 px-2 text-xs rounded border border-slate-200 bg-white" data-testid="session-copy-from">
+              {sessions.map((x) => <option key={x.session_id} value={x.session_name}>{x.session_name}</option>)}
+            </select>
+          </label>
+          <p className="text-[11px] text-slate-400 mt-1.5">The current session keeps running. A new session is added as Upcoming; use Activate when you are ready to switch. Fee configurations that already exist are never overwritten.</p>
+          {existing && (
+            <div className="mt-2 rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900 space-y-2" data-testid="session-existing-warning">
+              <p>{existing.message}</p>
+              <div className="flex gap-2">
+                <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setExisting(null)}>Cancel</Button>
+                <Button size="sm" className="h-7 text-xs bg-amber-600 hover:bg-amber-700 text-white" disabled={busy} onClick={() => create(true)} data-testid="session-confirm-existing">Create anyway</Button>
+              </div>
+            </div>
+          )}
+          {del && (
+            <div className={`mt-2 rounded-lg border p-2.5 text-xs space-y-2 ${del.usage?.has_records ? 'border-red-300 bg-red-50 text-red-900' : 'border-slate-300 bg-white text-slate-800'}`} data-testid="session-delete-panel">
+              {!del.usage ? <p>Checking {del.session.session_name} for linked records…</p>
+                : del.usage.has_records || !del.usage.deletable ? (
+                  <>
+                    <p data-testid="session-delete-blocked">{del.usage.message || `${del.session.session_name} cannot be deleted because records are associated with it.`}</p>
+                    <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setDel(null)}>OK</Button>
+                  </>
+                ) : (
+                  <>
+                    <p>Delete session <strong>{del.session.session_name}</strong>? It has no students, admissions, fees, payments or other records. This cannot be undone. Other sessions are not affected.</p>
+                    <div className="flex gap-2">
+                      <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setDel(null)}>Cancel</Button>
+                      <Button size="sm" className="h-7 text-xs bg-red-600 hover:bg-red-700 text-white" disabled={deleting} onClick={confirmDelete} data-testid="session-delete-confirm">Delete session</Button>
+                    </div>
+                  </>
+                )}
+            </div>
+          )}
+          {note && <p className="text-xs text-emerald-700 mt-1.5" data-testid="session-create-note">{note}</p>}
           {err && <p className="text-xs text-red-500 mt-1.5">{err}</p>}
         </div>
 
@@ -228,6 +320,13 @@ const ManageSessionsModal = ({ onClose }) => {
                   <button onClick={() => act(() => setArchived(s.session_id, false))} disabled={busy}
                     className="text-xs px-2 py-1 rounded-lg border border-blue-200 text-blue-700 hover:bg-blue-50">
                     Reopen
+                  </button>
+                )}
+                {!s.is_active && (
+                  <button onClick={() => askDelete(s)} disabled={busy || deleting}
+                    className="text-xs px-2 py-1 rounded-lg border border-red-200 text-red-600 hover:bg-red-50"
+                    data-testid={`session-delete-${s.session_name}`}>
+                    Delete
                   </button>
                 )}
               </div>

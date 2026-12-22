@@ -154,14 +154,14 @@ async def create_student(student: StudentCreate, request: Request):
                 student.parent_email
             )
 
-    admission_number = await generate_admission_number()
     from routes.fees import active_session, ensure_session_writable
     payload = student.model_dump()
     payload.pop("academic_year", None)
-    # Student is created in the session the admin is operating in. Past
-    # (archived) years are read-only.
+    payload.pop("roll_number", None)      # passed explicitly below (it was being supplied twice, which made this endpoint fail)
+    # Student is created in the session the admin is operating in, and numbered within that session.
     academic_year = request_session(request) or await active_session()
     await ensure_session_writable(academic_year)
+    admission_number = await generate_admission_number(academic_year)
     student_obj = StudentBase(
         **payload,
         admission_number=admission_number,
@@ -669,15 +669,18 @@ async def bulk_upload_students(request: Request):
         raise HTTPException(status_code=400, detail="No student data provided")
 
     from routes.fees import active_session
-    _ay = await active_session()
+    _ay = request_session(request) or await active_session()      # the session the admin has selected
     results = {"success": 0, "failed": 0, "errors": [], "admission_numbers": []}
 
     for idx, s in enumerate(students_data):
         try:
             if not dob_password(s.get("date_of_birth")):
                 raise ValueError("Date of birth is required (it becomes the student's login password)")
-            admission_number = await generate_admission_number()
-            student_obj = StudentBase(**s, admission_number=admission_number, academic_year=_ay)
+            admission_number = await generate_admission_number(_ay)
+            s = {k: v for k, v in s.items() if k not in ("roll_number", "admission_number", "academic_year")}
+            # every student needs a roll number: the unique (year, class, section, stream, roll) index rejects a second blank one
+            roll_number = str(await get_next_roll_number(s.get("class_name"), s.get("section"), s.get("stream")))
+            student_obj = StudentBase(**s, admission_number=admission_number, academic_year=_ay, roll_number=roll_number)
             student_dict = student_obj.model_dump()
             student_dict["created_at"] = student_dict["created_at"].isoformat()
             await db.students.insert_one(student_dict)
@@ -708,7 +711,8 @@ async def upload_students_csv(request: Request, file: UploadFile = File(...)):
         decoded = content.decode("latin-1")
 
     reader = csv.DictReader(io.StringIO(decoded))
-    from routes.fees import current_academic_year
+    from routes.fees import active_session
+    _csv_ay = request_session(request) or await active_session()      # the session the admin has selected
     results = {"success": 0, "failed": 0, "errors": [], "admission_numbers": []}
 
     for idx, row in enumerate(reader):
@@ -741,8 +745,10 @@ async def upload_students_csv(request: Request, file: UploadFile = File(...)):
             if not dob_password(student_data["date_of_birth"]):
                 raise ValueError("Date of birth is required (it becomes the student's login password)")
 
-            admission_number = await generate_admission_number()
-            student_obj = StudentBase(**student_data, admission_number=admission_number, academic_year=current_academic_year())
+            admission_number = await generate_admission_number(_csv_ay)
+            student_data.pop("roll_number", None)
+            roll_number = str(await get_next_roll_number(student_data["class_name"], student_data["section"], student_data.get("stream")))
+            student_obj = StudentBase(**student_data, admission_number=admission_number, academic_year=_csv_ay, roll_number=roll_number)
             student_dict = student_obj.model_dump()
             student_dict["created_at"] = student_dict["created_at"].isoformat()
             await db.students.insert_one(student_dict)
@@ -1125,8 +1131,8 @@ async def csv_import(request: Request):
     if not rows:
         raise HTTPException(status_code=400, detail="No rows provided")
 
-    from routes.fees import current_academic_year
-    acad_year = current_academic_year()
+    from routes.fees import active_session
+    acad_year = request_session(request) or await active_session()      # the session the admin has selected
 
     results = {
         "success": 0,
@@ -1166,7 +1172,7 @@ async def csv_import(request: Request):
                     raise ValueError(f"Admission number '{adm_no_override}' already exists in the database")
                 admission_number = adm_no_override
             else:
-                admission_number = await generate_admission_number()
+                admission_number = await generate_admission_number(acad_year)
 
             # ── Roll number ──────────────────────────────────────────────────
             if roll_override:

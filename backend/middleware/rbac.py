@@ -34,6 +34,11 @@ _PUBLIC_EXACT: frozenset = frozenset({
     "/api/auth/forgot-password",
     "/api/auth/reset-password",   # uses a one-time reset token, not a session
     "/api/auth/student-reset-password",  # admission no. + DOB verification, no session
+    "/api/auth/otp/config",       # OTP login: unauthenticated entry points (the code itself is the credential)
+    "/api/auth/otp/request",
+    "/api/auth/otp/verify",
+    "/api/auth/otp/select",
+    "/api/auth/otp/resend",
 
     # Webhooks — called by Razorpay/Stripe servers, not end-users
     "/api/webhook/razorpay",

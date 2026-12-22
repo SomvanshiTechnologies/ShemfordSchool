@@ -91,7 +91,12 @@ export const AuthProvider = ({ children }) => {
 
   const login = async (email, password) => {
     const response = await axios.post(`${API}/auth/login`, { email, password, platform: "web" });
-    const { token: newToken, refresh_token, user: userData, active_session } = response.data;
+    return applyLoginResponse(response.data);
+  };
+
+  // Stores a successful login response (password or OTP) exactly the same way.
+  const applyLoginResponse = (data) => {
+    const { token: newToken, refresh_token, user: userData, active_session } = data;
     localStorage.setItem('auth_token', newToken);
     if (refresh_token) localStorage.setItem('refresh_token', refresh_token);
     // Seed the academic session BEFORE setUser: SessionContext reads it the
@@ -158,6 +163,7 @@ export const AuthProvider = ({ children }) => {
     token,
     loading,
     login,
+    applyLoginResponse,
     register,
     loginWithGoogle,
     googleAuthEnabled: !!googleAuthUrl,

@@ -39,6 +39,11 @@ _ROUTE_LIMITS: dict[str, Tuple[int, int]] = {
     "POST /api/auth/register":          (5,    60),
     "POST /api/auth/forgot-password":   (3,  3600),
     "POST /api/auth/refresh":           (20,   60),
+    # OTP login: tight per-IP caps here; per-number caps, cooldown and attempt limits are enforced in the route
+    "POST /api/auth/otp/request":       (10, 3600),
+    "POST /api/auth/otp/resend":        (10, 3600),
+    "POST /api/auth/otp/verify":        (30,  900),
+    "POST /api/auth/otp/select":        (30,  900),
     "POST /api/auth/create-user":       (10,   60),
     "POST /api/auth/reset-password":    (5,   300),
     "PUT /api/auth/change-password":    (5,   300),

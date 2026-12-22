@@ -311,6 +311,12 @@ class StudentLedgerEntry(BaseModel):
     gross_amount: float
     concession_amount: float = 0
     concession_reason: Optional[str] = None
+    # When the concession was put on this fee (set automatically; older entries have none), and the
+    # category chosen for an admin concession (snapshot of the name; `sibling` = counts in the Sibling report).
+    concession_applied_at: Optional[str] = None
+    concession_category: Optional[str] = None
+    concession_category_id: Optional[str] = None
+    concession_category_sibling: bool = False
     late_fee_applied: float = 0
     net_amount: float   # gross - concession + late_fee
     due_date: str
@@ -327,6 +333,8 @@ class StudentLedgerEntry(BaseModel):
     def init_remaining_balance(self) -> 'StudentLedgerEntry':
         if self.remaining_balance == 0 and self.amount_paid == 0 and self.net_amount > 0:
             self.remaining_balance = self.net_amount
+        if self.concession_amount > 0 and not self.concession_applied_at:
+            self.concession_applied_at = datetime.now(timezone.utc).isoformat()
         return self
 
 
@@ -397,8 +405,9 @@ class FeeStructure(BaseModel):
     monthly_amount: float = 0  # auto-calculated: annual_fee / 12
     academic_year: str = Field(default_factory=_current_academic_year)
     due_day: int = 10  # day of month when fee is due
-    late_fee: float = 0  # late fee per month after due date
+    late_fee: float = 0  # fine per day after the due date (tuition only)
     late_fee_enabled: bool = False
+    fine_go_live_date: Optional[str] = None  # day the daily fine was switched on; old dues are fined from here
     is_active: bool = True
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 

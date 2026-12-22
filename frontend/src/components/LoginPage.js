@@ -9,6 +9,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
 import { Mail, Lock, User, Phone, ArrowLeft, KeyRound, CheckCircle, GraduationCap, Shield, Zap, Loader2, AlertCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import api from '../lib/api';
+import OtpLogin from './OtpLogin';
 import { clampISODate, todayISO } from '../lib/dateBounds';
 
 const LOGO_URL = "/logo.webp";
@@ -31,7 +32,7 @@ const Field = ({ label, icon: Icon, ...inputProps }) => (
 
 const LoginPage = () => {
   const navigate = useNavigate();
-  const { login, register, loginWithGoogle, googleAuthEnabled } = useAuth();
+  const { login, applyLoginResponse, register, loginWithGoogle, googleAuthEnabled } = useAuth();
 
   const [isLoading, setIsLoading]             = useState(false);
   const [showForgotPassword, setShowForgot]   = useState(false);
@@ -49,6 +50,29 @@ const LoginPage = () => {
   const [deletionPending, setDeletionPending] = useState(null); // {request_id, request_status, expires_at}
   const [revoking, setRevoking]               = useState(false);
   const [loginError, setLoginError]           = useState('');
+  // OTP login is offered only when the server can deliver a code (an SMS provider is configured)
+  const [otpConfig, setOtpConfig]             = useState(null);
+  const [showOtp, setShowOtp]                 = useState(false);
+  React.useEffect(() => {
+    api.get('/auth/otp/config').then((r) => setOtpConfig(r.data)).catch(() => setOtpConfig({ enabled: false }));
+  }, []);
+
+  const handleOtpLoggedIn = async (data) => {
+    applyLoginResponse(data);
+    toast.success('Welcome back!');
+    navigate('/dashboard');
+  };
+  // Account-status answers are the same as for password login
+  const handleOtpAccountProblem = (d) => {
+    if (d === 'APP_ONLY_LOGIN') { setShowOtp(false); setAppOnlyAlert(true); return true; }
+    if (typeof d === 'string' && d.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(d);
+        if (parsed.code === 'DELETION_PENDING') { setShowOtp(false); setDeletionPending(parsed); return true; }
+      } catch { /* fall through */ }
+    }
+    return false;
+  };
 
   const handleLogin = async (e) => {
     e.preventDefault();
@@ -223,6 +247,9 @@ const LoginPage = () => {
 
             {/* ── Sign In ── */}
             <TabsContent value="login">
+              {showOtp ? (
+                <OtpLogin onLoggedIn={handleOtpLoggedIn} onAccountProblem={handleOtpAccountProblem} onBack={() => setShowOtp(false)} />
+              ) : (
               <form onSubmit={handleLogin} className="space-y-4">
                 {appOnlyAlert && (
                   <div className="rounded-xl border border-orange-200 bg-orange-50 px-4 py-3 text-sm text-orange-800 space-y-1">
@@ -293,7 +320,19 @@ const LoginPage = () => {
                 >
                   Forgot your password?
                 </button>
+
+                {otpConfig?.enabled && (
+                  <button
+                    type="button"
+                    className="w-full rounded-xl border border-slate-200 bg-white hover:border-[#E88A1A] text-slate-700 h-11 text-sm font-semibold transition-all"
+                    onClick={() => { setShowOtp(true); setLoginError(''); }}
+                    data-testid="login-with-otp-btn"
+                  >
+                    Student login with OTP
+                  </button>
+                )}
               </form>
+              )}
 
               {googleAuthEnabled && (
                 <>
