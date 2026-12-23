@@ -7,7 +7,7 @@ import { Input } from './ui/input';
 import { Label } from './ui/label';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from './ui/tabs';
 import { toast } from 'sonner';
-import { Lock, Loader2, User as UserIcon, Trash2, AlertTriangle } from 'lucide-react';
+import { Lock, Loader2, User as UserIcon, Trash2, AlertTriangle, Landmark } from 'lucide-react';
 
 const SettingsPage = () => {
   const { user, setAuthUser, isAdmin } = useAuth();
@@ -50,6 +50,48 @@ const SettingsPage = () => {
       toast.error(err.response?.data?.detail || 'Failed to update profile');
     } finally {
       setMeSaving(false);
+    }
+  };
+
+  // ── My bank details (employees only: anyone whose login is linked to an employee record) ──
+    const [hasEmployee, setHasEmployee] = useState(false);
+  const [bankForm, setBankForm] = useState({ bank_account_number: '', bank_ifsc: '', bank_name: '', bank_account_holder: '' });
+  const [bankSaved, setBankSaved] = useState(false);       // details already on file
+  const [bankSaving, setBankSaving] = useState(false);
+  useEffect(() => {
+    let live = true;
+    api.get('/employees/me').then((res) => {
+      if (!live) return;
+      const e = res.data || {};
+      setHasEmployee(true);
+      setBankSaved(!!e.bank_account_number);
+      setBankForm({ bank_account_holder: e.bank_account_holder || '', bank_name: e.bank_name || '',
+        bank_account_number: e.bank_account_number || '', bank_ifsc: e.bank_ifsc || '' });
+    }).catch(() => { if (live) setHasEmployee(false); });      // 404 = not an employee: no Bank Details tab
+    return () => { live = false; };
+  }, [user?.user_id]);
+
+  const handleBankSave = async (e) => {
+    e.preventDefault();
+    const acc = bankForm.bank_account_number.trim();
+    const ifsc = bankForm.bank_ifsc.trim().toUpperCase();
+    if (!bankForm.bank_account_holder.trim()) { toast.error('Enter the account holder name'); return; }
+    if (!/^\d{8,18}$/.test(acc)) { toast.error('Account number must be 8 to 18 digits'); return; }
+    if (!bankForm.bank_name.trim()) { toast.error('Enter the bank name'); return; }
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) { toast.error('IFSC must look like ABCD0123456'); return; }
+    setBankSaving(true);
+    try {
+      const res = await api.put('/employees/me/bank', {
+        bank_account_holder: bankForm.bank_account_holder.trim(), bank_name: bankForm.bank_name.trim(),
+        bank_account_number: acc, bank_ifsc: ifsc,
+      });
+      setBankSaved(true);
+      setBankForm((f) => ({ ...f, bank_ifsc: res.data.bank_ifsc || ifsc }));
+      toast.success('Bank details saved');
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Could not save bank details');
+    } finally {
+      setBankSaving(false);
     }
   };
 
@@ -135,6 +177,11 @@ const SettingsPage = () => {
           <TabsTrigger value="password" className={triggerCls}>
             <Lock className="h-4 w-4" strokeWidth={1.5} /> Password
           </TabsTrigger>
+          {hasEmployee && (
+            <TabsTrigger value="bank" className={triggerCls} data-testid="settings-bank-tab">
+              <Landmark className="h-4 w-4" strokeWidth={1.5} /> Bank Details
+            </TabsTrigger>
+          )}
         </TabsList>
 
         {/* Single static panel — only the inner content changes per tab */}
@@ -256,6 +303,48 @@ const SettingsPage = () => {
           </TabsContent>
 
           {/* ── Password tab ── */}
+          {hasEmployee && (
+            <TabsContent value="bank" className="mt-0">
+              <Card className="border-0 shadow-none rounded-none bg-transparent">
+                <CardHeader className="pt-4 pb-2">
+                  <CardTitle className="text-sm font-bold uppercase tracking-wider flex items-center gap-2">
+                    <Landmark className="h-4 w-4" strokeWidth={1.5} /> Bank Account Details
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="pb-4">
+                  <p className="text-xs text-slate-500 mb-4">
+                    Your salary is paid to this account. {bankSaved ? 'Update the details below if they have changed.' : 'Add your account details so payroll can pay you.'}
+                  </p>
+                  <form onSubmit={handleBankSave} className="space-y-4 max-w-xl" data-testid="bank-form">
+                    <div>
+                      <Label className="text-xs font-bold uppercase tracking-wider">Account Number</Label>
+                      <Input className="mt-1 h-10 rounded-xl" inputMode="numeric" autoComplete="off" value={bankForm.bank_account_number} placeholder="8 to 18 digits"
+                        onChange={(e) => setBankForm((f) => ({ ...f, bank_account_number: e.target.value.replace(/\D/g, '') }))} data-testid="bank-account" />
+                    </div>
+                    <div className="max-w-xs">
+                      <Label className="text-xs font-bold uppercase tracking-wider">IFSC Code</Label>
+                      <Input className="mt-1 h-10 rounded-xl uppercase" value={bankForm.bank_ifsc} placeholder="ABCD0123456" maxLength={11}
+                        onChange={(e) => setBankForm((f) => ({ ...f, bank_ifsc: e.target.value.toUpperCase() }))} data-testid="bank-ifsc" />
+                    </div>
+                    <div>
+                      <Label className="text-xs font-bold uppercase tracking-wider">Bank Name</Label>
+                      <Input className="mt-1 h-10 rounded-xl" value={bankForm.bank_name} placeholder="e.g. State Bank of India"
+                        onChange={(e) => setBankForm((f) => ({ ...f, bank_name: e.target.value }))} data-testid="bank-name" />
+                    </div>
+                    <div>
+                      <Label className="text-xs font-bold uppercase tracking-wider">Account Holder Name</Label>
+                      <Input className="mt-1 h-10 rounded-xl" value={bankForm.bank_account_holder} placeholder="Name as in the bank account"
+                        onChange={(e) => setBankForm((f) => ({ ...f, bank_account_holder: e.target.value }))} data-testid="bank-holder" />
+                    </div>
+                    <Button type="submit" disabled={bankSaving} className="rounded-xl" data-testid="bank-save">
+                      {bankSaving ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : null}{bankSaved ? 'Update Bank Details' : 'Save Bank Details'}
+                    </Button>
+                  </form>
+                </CardContent>
+              </Card>
+            </TabsContent>
+          )}
+
           <TabsContent value="password" className="mt-0">
             <Card className="border-0 shadow-none rounded-none bg-transparent">
               <CardHeader className="pt-4 pb-2">

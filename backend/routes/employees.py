@@ -251,6 +251,33 @@ async def get_my_employee_record(request: Request):
     return decrypt_bank_fields(employee)
 
 
+@router.put("/employees/me/bank")
+async def update_my_bank_details(request: Request):
+    """An employee adds or updates their OWN bank account details (Settings -> Bank Details).
+
+    Only the four bank fields can be changed here; the same rules as when an admin enters them apply, and the account
+    number is stored encrypted. The audit log records that the details changed, never the account number itself."""
+    user = await get_current_user(request)
+    employee = await db.employees.find_one(
+        {"$or": [{"user_id": user["user_id"]}, {"email": user["email"]}]}, {"_id": 0})
+    if not employee:
+        raise HTTPException(status_code=404, detail="No employee record linked to your account")
+    body = await request.json()
+    account = str(body.get("bank_account_number") or "").strip()
+    ifsc = str(body.get("bank_ifsc") or "").strip().upper()
+    holder = str(body.get("bank_account_holder") or "").strip()
+    bank_name = str(body.get("bank_name") or "").strip()
+    _validate_bank_fields(account, ifsc, holder)
+    update = {"bank_account_number": account, "bank_ifsc": ifsc, "bank_account_holder": holder, "bank_name": bank_name or None}
+    encrypt_bank_fields(update)
+    update["bank_details_updated_at"] = datetime.now(timezone.utc).isoformat()
+    update["bank_details_updated_by"] = user["user_id"]
+    await db.employees.update_one({"employee_id": employee["employee_id"]}, {"$set": update})
+    await create_audit_log("employee", employee["employee_id"], "bank_details_update",
+                           {"account_last4": account[-4:], "ifsc": ifsc, "self_service": True}, user)
+    return decrypt_bank_fields(await db.employees.find_one({"employee_id": employee["employee_id"]}, {"_id": 0}))
+
+
 @router.get("/employees/me/payroll")
 async def get_my_payroll(
     request: Request,
