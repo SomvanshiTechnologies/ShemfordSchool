@@ -32,7 +32,7 @@ import uuid
 from pymongo import UpdateOne
 
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
+from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import inch
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
@@ -2182,8 +2182,8 @@ from reportlab.pdfgen import canvas as _pdfcanvas
 
 # ─── Fee receipt layout (two copies per A4: Office + Student) ─────────────────
 # Mirrors the school's reference receipt: same field order, same wording, same
-# table columns. Two copies are stamped on one A4 sheet — Office on the top
-# half, Student on the bottom half — with a dashed cut line between them.
+# table columns. Two copies are stamped side by side on one landscape A4 sheet — Office on
+# the left, Student on the right — with a dashed cut line between them.
 
 # The rupee glyph only exists in the TTF we register above; core Helvetica
 # would draw a black box, so fall back to "Rs." when no TTF was found.
@@ -2619,33 +2619,52 @@ async def download_receipt_pdf(payment_id: str, request: Request, ledger_id: Opt
         "status":       "Paid" if paid >= grand_total - 0.01 else "Partial",
     }
 
-    # ── One copy per A4 page: Office copy on page 1, Student copy on page 2 ──────
+    # ── One landscape A4 page: Office Copy on the left, Student Copy on the right, side by side ─────────
+    # Each copy is drawn at scale k: as large as the half-page allows (up to 1.8x the base text size), and
+    # EVERY fee row is listed. k shrinks only for a long fee list and never below 1.0 (the base size).
     buffer = io.BytesIO()
-    page_w, page_h = A4
-    c = _pdfcanvas.Canvas(buffer, pagesize=A4)
+    page_w, page_h = landscape(A4)
+    c = _pdfcanvas.Canvas(buffer, pagesize=landscape(A4))
     c.setTitle(f"Fee Receipt {receipt_data['payment_id']}")
 
-    # A4 portrait, ONE copy per page: page 1 = Office Copy, page 2 = Student Copy. Each copy uses the
-    # whole page width and is drawn at scale k (up to 1.8x the old text size) so it is easy to read, and
-    # EVERY fee row is listed. k shrinks only for a long fee list and never below 1.0 (the old size).
-    margin, top_margin, bottom_margin = 18, 22, 30
+    margin, gutter, top_margin, bottom_margin = 18, 12, 22, 24
+    copy_w = (page_w - 2 * margin - gutter) / 2
     avail_h = page_h - top_margin - bottom_margin
     base_h = 252 + max(0, len(rows) - 1) * 13.5 + (12 if receipt_data["split_parts"] else 0)
-    k = min(1.8, avail_h / base_h)
+    k = min(1.8, copy_w / 274.5, avail_h / base_h)
     if k < 1.0:
-        # An extremely long list (about 40+ fee rows): keep the old text size and let the surplus rows
+        # An extremely long list (about 30+ fee rows): keep the base text size and let the surplus rows
         # collapse into the existing "+ N more fee line(s)" summary row.
         k, base_h = 1.0, avail_h
-    base_w = (page_w - 2 * margin) / k
+    base_w = copy_w / k
     copy_h = base_h * k
+    copy_y = page_h - top_margin - copy_h
 
-    for label in ("Office Copy", "Student Copy"):
+    for idx, label in enumerate(("Office Copy", "Student Copy")):
         c.saveState()
-        c.translate(margin, page_h - top_margin - copy_h)
+        c.translate(margin + idx * (copy_w + gutter), copy_y)
         c.scale(k, k)
         _draw_receipt_copy(c, 0, 0, base_w, base_h, receipt_data, label)
         c.restoreState()
-        c.showPage()
+
+    # Dashed vertical cut line between the two copies
+    mid_x = margin + copy_w + gutter / 2
+    c.setStrokeColor(colors.HexColor("#999999"))
+    c.setLineWidth(0.6)
+    c.setDash(4, 3)
+    c.line(mid_x, copy_y - 8, mid_x, copy_y + copy_h + 8)
+    c.setDash()
+    c.saveState()
+    c.translate(mid_x, copy_y + copy_h / 2)
+    c.rotate(90)
+    c.setFont(_PDF_FONT_REG, 6.5)
+    lw = c.stringWidth("CUT HERE", _PDF_FONT_REG, 6.5)
+    c.setFillColor(colors.white)
+    c.rect(-lw / 2 - 4, -3.2, lw + 8, 7.5, stroke=0, fill=1)
+    c.setFillColor(colors.HexColor("#999999"))
+    c.drawCentredString(0, -2, "CUT HERE")
+    c.restoreState()
+    c.showPage()
     c.save()
     buffer.seek(0)
     # FeesReceipt_StudentName.pdf — strip anything that isn't alphanumeric so the
