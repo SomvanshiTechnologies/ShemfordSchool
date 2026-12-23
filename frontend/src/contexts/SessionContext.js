@@ -25,6 +25,7 @@ const VIEW_KEY = 'view_session';
 
 export const SessionProvider = ({ children }) => {
   const { user, isAdmin } = useAuth();
+  const canSwitchSession = isAdmin || user?.role === 'accountant';
   const [activeSession, setActiveSession] = useState('');
   const [available, setAvailable] = useState([]);
   const [sessions, setSessions] = useState([]); // full session objects (status, dates)
@@ -46,7 +47,7 @@ export const SessionProvider = ({ children }) => {
       // was deleted or archived.
       if (active) {
         const stored = localStorage.getItem(VIEW_KEY);
-        const next = isAdmin && stored && avail.includes(stored) ? stored : active;
+        const next = canSwitchSession && stored && avail.includes(stored) ? stored : active;
         setViewSessionState(next);
         localStorage.setItem(VIEW_KEY, next);
       }
@@ -55,7 +56,7 @@ export const SessionProvider = ({ children }) => {
     } finally {
       setLoading(false);
     }
-  }, [isAdmin]);
+  }, [canSwitchSession]);
 
   // (Re)load the session whenever auth state changes. On the login page there is
   // no user yet and /settings/session 401s, leaving the session empty. The moment

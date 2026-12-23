@@ -292,30 +292,31 @@ def session_year_filter(request):
 
 async def enforce_session_scope(user, request, requested=None, *, admin_all_sessions=False):
     """Resolve the academic session a request may be scoped to, enforcing that
-    ONLY admins can view a NON-active session.
+    ONLY admins and accountants can view a NON-active session.
 
-    The UI exposes the session switcher to admins alone (Layout.js), so a
-    non-admin should never be operating outside the active session. This is the
+    The UI exposes the session switcher to admins and accountants (Layout.js); every
+    other role should never be operating outside the active session. This is the
     matching server-side guard: it prevents a non-admin from reaching a past
     session by hand-crafting an `academic_year` query param or an
     `X-Academic-Year` header.
 
     Behaviour is designed to preserve each endpoint's *existing admin*
     resolution while only clamping non-admins:
-      - ADMIN: the requested session (param or X-Academic-Year header) passes
+      - ADMIN / ACCOUNTANT: the requested session (param or X-Academic-Year header) passes
         through unchanged. When an admin requests nothing, the fallback matches
         the endpoint's original default — the active session, or None (i.e. no
         academic_year filter → all sessions) when ``admin_all_sessions=True``.
-      - NON-ADMIN: always the active session, regardless of what was requested.
+      - Any other role: always the active session, regardless of what was requested.
+    (Creating, editing, activating, reopening and deleting sessions stays admin-only in routes/settings.py.)
 
     Pass the caller's resolved ``user`` and the endpoint's optional
     ``academic_year`` param as ``requested``."""
     asked = (requested or request_session(request) or "").strip() or None
-    if user and user.get("role") == UserRole.ADMIN:
+    if user and user.get("role") in (UserRole.ADMIN, UserRole.ACCOUNTANT):
         if asked:
             return asked
         return None if admin_all_sessions else await active_session_name()
-    # Non-admin: ignore any requested past session — pin to the active session.
+    # Other roles: ignore any requested past session — pin to the active session.
     return await active_session_name()
 
 

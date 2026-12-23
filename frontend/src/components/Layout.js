@@ -78,7 +78,7 @@ const ModalPortal = ({ children }) => {
 // academic session, lets the admin switch which session they're viewing (all
 // modules scope their data to it) and edit the active session. DB-backed via
 // the session context (/settings/session). Defaults to the current year.
-const SidebarSessionSelector = () => {
+const SidebarSessionSelector = ({ canManage = false }) => {
   const { activeSession, viewSession, availableSessions, setViewSession, sessions } = useSession();
   const [pending, setPending] = useState(null);   // session awaiting switch confirmation
   const [showManage, setShowManage] = useState(false);
@@ -124,14 +124,16 @@ const SidebarSessionSelector = () => {
           You are managing records for {viewSession.replace('-', '–')}. The active academic session remains {activeSession.replace('-', '–')} until the new session is activated.
         </p>
       )}
-      <button
+      {canManage && <button
         type="button"
         onClick={() => setShowManage(true)}
         className="mx-2 mt-1 mb-1 flex items-center gap-2 px-3 py-1.5 text-[11px] text-slate-500 hover:text-white transition-colors"
         data-testid="manage-sessions-btn"
       >
         <Settings className="h-3 w-3" /> Manage Sessions
-      </button>
+      </button>}
+
+      <div className="h-3" aria-hidden="true" />
 
       {/* Confirm switching the viewed session — portaled to body so it
           centres on the viewport (the sidebar's transform would otherwise
@@ -144,7 +146,7 @@ const SidebarSessionSelector = () => {
               <p className="text-sm text-slate-500 mb-4">
                 The platform will show <strong>{pending}</strong> data across all modules.
                 {pending !== activeSession && ` New admissions and entries you make will go into ${pending}. `}
-                The current session ({activeSession}) is not changed; use Manage Sessions → Activate to change it.
+                The current session ({activeSession}) is not changed.{canManage ? ' Use Manage Sessions → Activate to change it.' : ''}
               </p>
               <div className="flex justify-end gap-2">
                 <button onClick={() => setPending(null)} className="px-3 py-2 text-sm rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50">Cancel</button>
@@ -155,7 +157,7 @@ const SidebarSessionSelector = () => {
         </ModalPortal>
       )}
 
-      {showManage && <ManageSessionsModal onClose={() => setShowManage(false)} />}
+      {canManage && showManage && <ManageSessionsModal onClose={() => setShowManage(false)} />}
     </>
   );
 };
@@ -391,7 +393,7 @@ const Sidebar = ({ isOpen, onClose }) => {
           {/* ── Navigation ── */}
           <ScrollArea className="flex-1 py-2">
             <nav className="px-1">
-              {user?.role === 'admin' && <SidebarSessionSelector onNavigate={onClose} />}
+              {(user?.role === 'admin' || user?.role === 'accountant') && <SidebarSessionSelector onNavigate={onClose} canManage={user?.role === 'admin'} />}
               {SIDEBAR_SECTIONS.map((section, sectionIdx) => {
                 const sectionItems = menuItems.filter(item => section.names.includes(item.name));
                 if (!sectionItems.length) return null;
