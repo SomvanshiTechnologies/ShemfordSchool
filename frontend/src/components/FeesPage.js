@@ -1669,7 +1669,8 @@ const FeesPage = () => {
                         type="number"
                         min={0}
                         className="h-8 text-sm"
-                        value={configForm[comp.key] ?? 0}
+                        value={configForm[comp.key] ? configForm[comp.key] : ''}
+                        placeholder="0"
                         disabled={comp.key === 'late_fee' && isAccountantOnly}
                         title={comp.key === 'late_fee' ? (isAccountantOnly ? 'Only an admin can set the fine' : comp.tip) : undefined}
                         onChange={e => setConfigForm(f => ({ ...f, [comp.key]: parseFloat(e.target.value) || 0 }))}
@@ -1689,7 +1690,8 @@ const FeesPage = () => {
                 <Input
                   type="number" min={1} max={28}
                   className="mt-1 h-8 text-sm"
-                  value={configForm.due_day ?? 10}
+                  value={configForm.due_day ?? ''}
+                  placeholder="10"
                   onChange={e => setConfigForm(f => ({ ...f, due_day: parseInt(e.target.value) || 10 }))}
                 />
               </div>
@@ -1698,38 +1700,31 @@ const FeesPage = () => {
                 <Input
                   type="number" min={0} max={30}
                   className="mt-1 h-8 text-sm"
-                  value={configForm.grace_days ?? 0}
+                  value={configForm.grace_days ? configForm.grace_days : ''}
+                  placeholder="0"
                   onChange={e => setConfigForm(f => ({ ...f, grace_days: parseInt(e.target.value) || 0 }))}
                 />
               </div>
-              <div>
-                <Label className="text-xs font-bold uppercase tracking-wider">Sibling — Admission Disc Rs.</Label>
-                <div className="relative mt-1">
-                  <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-slate-400 pointer-events-none">Rs.</span>
-                  <Input
-                    type="number" min={0}
-                    className="h-8 text-sm pl-8"
-                    disabled={isAccountantOnly}
-                    title={isAccountantOnly ? 'Only an admin can set discounts' : undefined}
-                    value={configForm.sibling_admission_discount_amount ?? 0}
-                    onChange={e => setConfigForm(f => ({ ...f, sibling_admission_discount_amount: parseFloat(e.target.value) || 0 }))}
-                  />
-                </div>
-              </div>
-              <div>
-                <Label className="text-xs font-bold uppercase tracking-wider">Sibling — Tuition Disc Rs.</Label>
-                <div className="relative mt-1">
-                  <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-slate-400 pointer-events-none">Rs.</span>
-                  <Input
-                    type="number" min={0}
-                    className="h-8 text-sm pl-8"
-                    disabled={isAccountantOnly}
-                    title={isAccountantOnly ? 'Only an admin can set discounts' : undefined}
-                    value={configForm.sibling_tuition_discount_amount ?? 0}
-                    onChange={e => setConfigForm(f => ({ ...f, sibling_tuition_discount_amount: parseFloat(e.target.value) || 0 }))}
-                  />
-                </div>
-              </div>
+              <SiblingDiscountField
+                label="Sibling — Admission Disc"
+                baseLabel="Admission Fee"
+                base={configForm.admission_fee}
+                amount={configForm.sibling_admission_discount_amount}
+                onAmountChange={(v) => setConfigForm(f => ({ ...f, sibling_admission_discount_amount: v }))}
+                disabled={isAccountantOnly}
+                title={isAccountantOnly ? 'Only an admin can set discounts' : undefined}
+                testId="sibling-admission"
+              />
+              <SiblingDiscountField
+                label="Sibling — Tuition Disc"
+                baseLabel="Monthly Tuition"
+                base={configForm.monthly_tuition}
+                amount={configForm.sibling_tuition_discount_amount}
+                onAmountChange={(v) => setConfigForm(f => ({ ...f, sibling_tuition_discount_amount: v }))}
+                disabled={isAccountantOnly}
+                title={isAccountantOnly ? 'Only an admin can set discounts' : undefined}
+                testId="sibling-tuition"
+              />
             </div>
 
             <div>
@@ -2325,6 +2320,91 @@ const FeesPage = () => {
 };
 
 // ─── Fee Type Dropdown (Monthly / Yearly) ────────────────────────────────────
+
+// Sibling discount with two synchronized inputs, Amount (₹) and Percentage (%). Typing in either one recalculates the other in real
+// time from the fee it applies to; the field edited last is the source, so changing the fee above keeps what the admin typed and
+// recalculates the other. Typing the amount never goes through a rounded percentage, so it is saved exactly as entered. Only the rupee
+// amount is stored and used in the fee calculation (once), exactly as before.
+const SiblingDiscountField = ({ label, baseLabel, base, amount, onAmountChange, disabled, title, testId }) => {
+  const baseNum = Number(base) || 0;
+  const round2 = (n) => Math.round(n * 100) / 100;
+  const num = (t) => parseFloat(t) || 0;
+  const clean = (t) => { const x = String(t).replace(/[^0-9.]/g, ''); const i = x.indexOf('.'); return i < 0 ? x : x.slice(0, i + 1) + x.slice(i + 1).replace(/\./g, ''); };
+  const pctFrom = (a, b) => (b > 0 && a > 0 ? String(round2(a / b * 100)) : '');
+  const [amtText, setAmtText] = useState(Number(amount) > 0 ? String(amount) : '');
+  const [pctText, setPctText] = useState(pctFrom(Number(amount) || 0, baseNum));
+  const source = useRef('amount');                 // which field was edited last: 'amount' | 'percent'
+
+  // the amount was changed from outside (another configuration loaded into the dialog)
+  useEffect(() => {
+    if ((Number(amount) || 0) !== num(amtText)) {
+      source.current = 'amount';
+      setAmtText(Number(amount) > 0 ? String(amount) : '');
+      setPctText(pctFrom(Number(amount) || 0, baseNum));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [amount]);
+
+  // the fee changed: keep the field edited last, recalculate the other one
+  useEffect(() => {
+    if (source.current === 'percent') {
+      const a = round2(baseNum * Math.min(100, num(pctText)) / 100);
+      setAmtText(a > 0 ? String(a) : '');
+      if (a !== (Number(amount) || 0)) onAmountChange(a);
+    } else {
+      setPctText(pctFrom(num(amtText), baseNum));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [baseNum]);
+
+  const onAmt = (e) => {
+    let t = clean(e.target.value);
+    let a = Math.max(0, num(t));
+    if (baseNum > 0 && a > baseNum) { a = baseNum; t = String(baseNum); }       // a discount cannot exceed the fee
+    source.current = 'amount';
+    setAmtText(t);
+    setPctText(pctFrom(a, baseNum));
+    onAmountChange(a);
+  };
+  const onPct = (e) => {
+    let t = clean(e.target.value);
+    if (num(t) > 100) t = '100';
+    source.current = 'percent';
+    setPctText(t);
+    const a = round2(baseNum * Math.max(0, num(t)) / 100);
+    setAmtText(a > 0 ? String(a) : '');
+    onAmountChange(a);
+  };
+
+  const cap = 'text-[10px] font-semibold text-slate-500 mb-0.5';
+  return (
+    <div>
+      <Label className="text-xs font-bold uppercase tracking-wider">{label}</Label>
+      <div className="mt-1 grid grid-cols-2 gap-2">
+        <div>
+          <div className={cap}>Amount (₹)</div>
+          <div className="relative">
+            <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-slate-400 pointer-events-none">Rs.</span>
+            <Input type="text" inputMode="decimal" className="h-8 text-sm pl-8" placeholder="0" disabled={disabled} title={title}
+              value={amtText} onChange={onAmt} data-testid={`${testId}-amount`} />
+          </div>
+        </div>
+        <div>
+          <div className={cap}>Percentage (%)</div>
+          <div className="relative">
+            <Input type="text" inputMode="decimal" className="h-8 text-sm pr-7" placeholder="0" disabled={disabled}
+              title={baseNum <= 0 ? 'The amount is worked out once the fee above is entered' : title}
+              value={pctText} onChange={onPct} data-testid={`${testId}-pct`} />
+            <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-slate-400 pointer-events-none">%</span>
+          </div>
+        </div>
+      </div>
+      {baseNum <= 0 && (
+        <p className="mt-1 text-[11px] text-amber-600" data-testid={`${testId}-hint`}>{baseLabel} is 0 or empty. Enter it under Fee Components above to calculate the % and amount.</p>
+      )}
+    </div>
+  );
+};
 
 const FeeTypeDropdown = ({ label, entries, payLedgerIds, setPayLedgerIds }) => {
   const [open, setOpen] = React.useState(false);

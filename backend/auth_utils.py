@@ -422,27 +422,32 @@ def calculate_grade(percentage: float) -> str:
 
 # ─── Atomic admission number generation ───────────────────────────────────────
 
+ADMISSION_SERIAL_START = 101      # the first admission of every session is <YY>0101, e.g. 270101 for 2027-2028
+
+
 async def generate_admission_number(session: str = None) -> str:
     """
     Generate a sequential, collision-free admission number for an academic session.
-    Format: SFS<session start year>/0001, e.g. SFS2027/0001 for 2027-2028.
+    Format: <last two digits of the session's start year><4-digit serial>, the serial starting at 0101.
+    2027-2028 -> 270101, 270102, 270103 ...    2026-2027 -> 260101, 260102 ...
 
-    `session` is the academic year the student is being admitted into (the admin-selected session). Numbers are
-    sequential and unique within each session: one atomic counter per session start year. If a number from that
-    series already exists (imported or issued by the older calendar-year numbering) the counter moves past it, so a
-    number is never issued twice.
+    `session` is the academic year the student is being admitted into (the admin-selected session). Numbers are sequential
+    and unique within each session: one atomic counter per session start year. Students admitted earlier keep the numbers
+    they already have (for example SFS2026/0003); if a number from this series already exists the counter moves past it,
+    so a number is never issued twice.
     """
     m = _re.match(r"^(\d{4})-\d{4}$", session or "")
     year = int(m.group(1)) if m else datetime.now().year
     counter_key = f"admission_{year}"
     while True:
+        # atomic: continue from the stored serial, but never below the first serial of the series
         counter = await db.counters.find_one_and_update(
             {"_id": counter_key},
-            {"$inc": {"seq": 1}},
+            [{"$set": {"seq": {"$add": [{"$max": [{"$ifNull": ["$seq", 0]}, ADMISSION_SERIAL_START - 1]}, 1]}}}],
             upsert=True,
-            return_document=True
+            return_document=True,
         )
-        number = f"SFS{year}/{counter['seq']:04d}"
+        number = f"{year % 100:02d}{counter['seq']:04d}"
         if not await db.students.find_one({"admission_number": number}, {"_id": 1}):
             return number
 

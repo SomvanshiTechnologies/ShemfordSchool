@@ -239,10 +239,26 @@ const feeCategoryParams = (value) => {
 const PAYMENT_METHODS = [
   { value: 'cash', label: 'Cash' },
   { value: 'online', label: 'Online' },
+  { value: 'upi', label: 'UPI' },
   { value: 'cheque', label: 'Cheque' },
   { value: 'bank_transfer', label: 'Bank Transfer' },
+  { value: 'pos_terminal', label: 'POS Terminal (Ezetap)' },
   { value: 'split', label: 'Split (Cash + Online)' },
 ];
+
+// The filter lists the payment methods the application really has: the admin-managed list (Settings → Payment Methods) plus any
+// method that appears on a recorded payment. The static list above is only the fallback if the request fails.
+const usePaymentMethodOptions = () => {
+  const [opts, setOpts] = useState(PAYMENT_METHODS);
+  useEffect(() => {
+    let live = true;
+    api.get('/fees/reports/payment-methods')
+      .then((r) => { if (live && Array.isArray(r.data) && r.data.length) setOpts(r.data); })
+      .catch(() => {});
+    return () => { live = false; };
+  }, []);
+  return opts;
+};
 
 // ─── Collection Report ───────────────────────────────────────────────────────
 
@@ -267,6 +283,7 @@ const fmtPeriod = (s, rollup) => {
 };
 
 const CollectionReport = ({ classes, sections }) => {
+  const paymentMethods = usePaymentMethodOptions();
   const { viewSession, sessionBounds, sessionToday } = useSession();
   const [filters, setFilters] = useState(COLLECTION_DEFAULTS);
   const [rows, setRows] = useState([]);
@@ -407,7 +424,7 @@ const CollectionReport = ({ classes, sections }) => {
                 <SelectTrigger className="h-9 text-sm mt-1"><SelectValue placeholder="Select" /></SelectTrigger>
                 <SelectContent position="popper" side="bottom" sideOffset={4} avoidCollisions={false}>
                   <SelectItem value="all">All Methods</SelectItem>
-                  {PAYMENT_METHODS.map((m) => <SelectItem key={m.value} value={m.value}>{m.label}</SelectItem>)}
+                  {paymentMethods.map((m) => <SelectItem key={m.value} value={m.value}>{m.label}</SelectItem>)}
                 </SelectContent>
               </Select>
             </div>
@@ -813,12 +830,6 @@ const STATUS_OPTION = { key: 'status', label: 'Entries', def: 'active', choices:
 const sumOf = (rows, k) => rows.reduce((s, r) => s + (r[k] || 0), 0);
 
 const EXTRA_REPORTS = {
-  online: {
-    title: 'Online Fees Collection Report', apiPath: '/fees/reports/online-collection', filename: 'online-collection-report',
-    columns: COLLECTION_COLUMNS,
-    dateNote: 'Payments made online or on the card machine (POS). For a split payment only its online part is counted.',
-    summary: (rows) => <>{rows.length} {rows.length === 1 ? 'payment' : 'payments'} · <strong className="text-green-700">{inr(sumOf(rows, 'amount'))}</strong> collected online</>,
-  },
   onlineAdmission: {
     title: 'Online Admission Fees Collection Report', apiPath: '/fees/reports/online-admission-collection', filename: 'online-admission-collection-report',
     columns: COLLECTION_COLUMNS,
@@ -914,6 +925,7 @@ const initialFilters = (cfg) => ({
 
 const ExtraReport = ({ kind, classes, sections }) => {
   const cfg = EXTRA_REPORTS[kind];
+  const paymentMethods = usePaymentMethodOptions();
   const { viewSession, sessionBounds, sessionToday } = useSession();
   const [filters, setFilters] = useState(() => initialFilters(cfg));
   const [studentList, setStudentList] = useState([]);
@@ -1152,7 +1164,7 @@ const ExtraReport = ({ kind, classes, sections }) => {
                   <SelectTrigger className="h-9 text-sm mt-1"><SelectValue placeholder="Select" /></SelectTrigger>
                   <SelectContent position="popper" side="bottom" sideOffset={4} avoidCollisions={false}>
                     <SelectItem value="all">All Methods</SelectItem>
-                    {PAYMENT_METHODS.map((m) => <SelectItem key={m.value} value={m.value}>{m.label}</SelectItem>)}
+                    {paymentMethods.map((m) => <SelectItem key={m.value} value={m.value}>{m.label}</SelectItem>)}
                   </SelectContent>
                 </Select>
               </div>
@@ -1402,7 +1414,7 @@ const REPORT_GROUPS = [
   { key: 'fee', label: 'Fee Reports', tabs: [
     { key: 'balanceStatement', label: 'Balance Fees Statement' },
     { key: 'statement', label: 'Fees Statement' },
-    { key: 'online', label: 'Online Fees Collection Report' },
+    { key: 'collection', label: 'Fees Collection Report' },
     { key: 'due', label: 'Due Fees Report' },
     { key: 'balance', label: 'Balance Fees Report' },
     { key: 'balanceRemark', label: 'Balance Fees Report With Remark' },

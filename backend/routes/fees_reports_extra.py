@@ -55,7 +55,7 @@ async def _payments_and_entries(duration, start_date, end_date, academic_year, s
     if student_id:
         q["student_id"] = student_id
     if payment_method:
-        q["payment_method"] = {"$regex": f"^{F.re.escape(payment_method)}$", "$options": "i"}
+        q["payment_method"] = F._payment_method_filter(payment_method)
     payments = await F.db.fee_payments.find(q, {"_id": 0}).sort("payment_date", 1).to_list(50000)
     ids = list({i for p in payments for i in (p.get("installment_ids") or []) if i})
     entries = await F.db.student_ledger.find({"ledger_id": {"$in": ids}}, {"_id": 0}).to_list(200000) if ids else []
@@ -564,6 +564,30 @@ PAYROLL_COLUMNS = [
     ("ESI (Rs.)", "esi", _I, "R"), ("TDS (Rs.)", "tds", _I, "R"), ("Other (Rs.)", "other", _I, "R"),
     ("Net Pay (Rs.)", "net", _I, "R"), ("Status", "status", _S, "C"), ("Paid On", "paid_on", _D, "C"),
 ]
+
+
+@F.router.get("/fees/reports/payment-methods")
+async def report_payment_methods(request: F.Request):
+    """The payment methods a report can be filtered by: the methods configured in Settings -> Payment Methods, plus every
+    method that actually appears on a recorded payment (card-machine modes such as pos_card, or a method that has since been
+    switched off), so no payment is ever left without a filter option. 'pos_terminal' is a collect-dialog choice, not a stored
+    value, so choosing it matches every card-machine payment (pos_card, pos_upi, pos_all ...)."""
+    await F.require_roles(F.UserRole.ADMIN, F.UserRole.ACCOUNTANT)(request)
+    from routes.settings import _get_payment_methods
+    configured = await _get_payment_methods()
+    used = [m for m in await F.db.fee_payments.distinct("payment_method") if m]
+    out, seen = [], set()
+    for m in configured:
+        v = m.get("value")
+        if not v or v in seen or (m.get("active") is False and v not in used and v != "pos_terminal"):
+            continue
+        seen.add(v)
+        out.append({"value": v, "label": m.get("label") or F._payment_mode_label(v)})
+    for v in sorted(used):
+        if v not in seen and not (v.startswith("pos_") and "pos_terminal" in seen):   # covered by the single POS option
+            seen.add(v)
+            out.append({"value": v, "label": F._payment_mode_label(v)})
+    return out
 
 
 def _student_title(title: str, rows: list) -> str:

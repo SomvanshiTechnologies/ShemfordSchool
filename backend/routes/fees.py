@@ -2254,6 +2254,15 @@ def _money(v) -> str:
         return f"{_RUPEE}0.00"
 
 
+def _payment_method_filter(value) -> dict:
+    """Mongo condition for a report's Payment Method filter. 'POS' (the card-machine choice in the collect dialog, stored as
+    pos_card / pos_upi / pos_all ...) matches every card-machine payment; any other value matches that exact stored method."""
+    v = (value or "").strip()
+    if v.lower() in ("pos", "pos_terminal"):
+        return {"$regex": "^pos_", "$options": "i"}
+    return {"$regex": f"^{re.escape(v)}$", "$options": "i"}
+
+
 def _payment_mode_label(method) -> str:
     """Human label for a stored payment_method.
 
@@ -2996,7 +3005,7 @@ async def _collect_report_rows(
             end_excl = range_end + "T99"
         pay_query["payment_date"] = {"$gte": range_start, "$lt": end_excl}
     if payment_method:
-        pay_query["payment_method"] = {"$regex": f"^{re.escape(payment_method)}$", "$options": "i"}
+        pay_query["payment_method"] = _payment_method_filter(payment_method)
     if student_id:
         pay_query["student_id"] = student_id
     payments = await db.fee_payments.find(pay_query, {"_id": 0}).sort("payment_date", -1).to_list(20000)
@@ -3797,7 +3806,7 @@ async def _paid_report_rows(duration="all_time", start_date=None, end_date=None,
     if academic_year:
         pay_query["academic_year"] = academic_year
     if payment_method:
-        pay_query["payment_method"] = {"$regex": f"^{re.escape(payment_method)}$", "$options": "i"}
+        pay_query["payment_method"] = _payment_method_filter(payment_method)
     if student_id:
         pay_query["student_id"] = student_id
     payments = await db.fee_payments.find(pay_query, {"_id": 0}).sort("payment_date", -1).to_list(50000)
