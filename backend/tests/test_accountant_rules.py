@@ -1,7 +1,8 @@
 """Accountant role rules.
 
 Accountant may: view/edit student details, run admissions, run upgradations, collect fees.
-Accountant may NOT: back-date a payment, or grant any discount (concession, sibling flag, sibling discount amounts).
+Accountant may also: back-date a fee payment and change an admission number.
+Accountant may NOT: grant any discount (concession, sibling flag, sibling discount amounts) - those stay with the admin.
 Admins keep every ability.
 
 The handlers are called directly with a stand-in for require_roles that enforces the same role list the real
@@ -114,7 +115,7 @@ async def test_concession_refused_for_accountant_but_reaches_logic_for_admin(mon
     as_role(monkeypatch, fees, UserRole.ADMIN)
     with pytest.raises(HTTPException) as e:
         await fees.apply_concession(FakeRequest(body))
-    # got past the role check: a concession now also needs a discount category, so the admin is asked for one
+    # got past the role check: a concession also needs a discount category, so the admin is asked for one
     assert e.value.status_code == 400 and "category" in e.value.detail.lower()
 
 
@@ -229,7 +230,7 @@ def _today():
 
 
 @pytest.mark.anyio
-async def test_accountant_cannot_back_date_a_fee_payment(monkeypatch):
+async def test_accountant_can_back_date_a_fee_payment(monkeypatch):
     monkeypatch.setattr(fees, "db", _Db({"student_id": "stu_1"}))
 
     async def stop(*a, **k):
@@ -237,13 +238,10 @@ async def test_accountant_cannot_back_date_a_fee_payment(monkeypatch):
 
     monkeypatch.setattr(fees, "refresh_overdue_for_student", stop)     # first step after the date rule
     as_role(monkeypatch, fees, UserRole.ACCOUNTANT)
-    yesterday = (datetime.now() - timedelta(days=3)).strftime("%Y-%m-%d")
-    with pytest.raises(HTTPException) as e:
-        await fees.pay_fee(FakeRequest({"student_id": "stu_1", "payment_date": yesterday}))
-    assert e.value.status_code == 403 and "back-dated" in e.value.detail.lower()
-    # today's date (what the collect dialog sends by default) and no date at all are fine
-    for body in ({"student_id": "stu_1", "payment_date": _today()}, {"student_id": "stu_1"}):
-        with pytest.raises(_Stop):
+    old = (datetime.now() - timedelta(days=3)).strftime("%Y-%m-%d")
+    for body in ({"student_id": "stu_1", "payment_date": old}, {"student_id": "stu_1", "payment_date": _today()},
+                 {"student_id": "stu_1"}):
+        with pytest.raises(_Stop):                  # not refused: reaches the payment logic
             await fees.pay_fee(FakeRequest(body))
 
 
@@ -259,3 +257,39 @@ async def test_admin_can_still_back_date(monkeypatch):
     old = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
     with pytest.raises(_Stop):                      # not refused: reaches the payment logic
         await fees.pay_fee(FakeRequest({"student_id": "stu_1", "payment_date": old}))
+
+
+@pytest.mark.anyio
+async def test_accountant_and_admin_can_change_an_admission_number_but_it_must_be_unique(monkeypatch):
+    old = {"student_id": "stu_1", "class_name": "5th", "section": "Blue", "academic_year": "2026-2027",
+           "is_active": True, "admission_number": "260101"}
+
+    async def writable(year):
+        return None
+
+    monkeypatch.setattr("routes.fees.ensure_session_writable", writable)
+    for role in (UserRole.ACCOUNTANT, UserRole.ADMIN):
+        db = _Db(old)
+
+        class _NoClash(type(db.students)):
+            async def find_one(self, flt, *a, **k):          # the "is this number taken?" lookup finds nobody
+                return None if "admission_number" in flt else await super().find_one(flt, *a, **k)
+
+        class _Many:
+            async def update_many(self, *a, **k):
+                return None
+
+        db.students = _NoClash(old)
+        db.student_ledger = db.fee_payments = _Many()
+        monkeypatch.setattr(students, "db", db)
+        as_role(monkeypatch, students, role)
+        await students.update_student("stu_1", FakeRequest({"admission_number": "260150"}))
+        assert db.students.updates[0]["$set"]["admission_number"] == "260150", role
+
+    # a number already used by another student is refused
+    db = _Db(old)
+    monkeypatch.setattr(students, "db", db)               # this stand-in finds a student for every lookup
+    as_role(monkeypatch, students, UserRole.ACCOUNTANT)
+    with pytest.raises(HTTPException) as e:
+        await students.update_student("stu_1", FakeRequest({"admission_number": "260150"}))
+    assert e.value.status_code == 409

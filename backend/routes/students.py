@@ -377,13 +377,11 @@ async def update_student(student_id: str, request: Request):
     for f in IMMUTABLE:
         body.pop(f, None)
 
-    # The admission number can be corrected by an admin only. It must stay unique across all students.
+    # The admission number can be corrected by an admin or accountant. It must stay unique across all students.
     new_adm = body.pop("admission_number", None)
     new_adm = str(new_adm).strip() if new_adm is not None else None
     adm_changed = bool(new_adm) and new_adm != (old_student.get("admission_number") or "")
     if adm_changed:
-        if user["role"] != UserRole.ADMIN:
-            raise HTTPException(status_code=403, detail="Only an admin can change an admission number.")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9/\-_.]{1,29}", new_adm):
             raise HTTPException(status_code=400, detail="Admission number can use letters, digits and / - _ . only (2-30 characters).")
         if await db.students.find_one({"admission_number": {"$regex": f"^{re.escape(new_adm)}$", "$options": "i"},

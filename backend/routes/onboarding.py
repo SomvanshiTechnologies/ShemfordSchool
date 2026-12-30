@@ -439,8 +439,8 @@ async def complete_onboarding(onboarding_id: str, request: Request):
     body = await request.json()
     admin_override = body.get("admin_override", False)
 
-    # Optional discount given at admission ({"category_id", "amount" (rupees), "reason"}). Admin-only, like the Apply Discount
-    # form, and checked BEFORE anything is created so a bad value never leaves a half-admitted student.
+    # Optional discount given at admission ({"category_id", "amount" (rupees), "reason"}). Admin or accountant, like the Apply
+    # Discount form, and checked BEFORE anything is created so a bad value never leaves a half-admitted student.
     discount = body.get("discount") or None
     discount_category = None
     if discount and float(discount.get("amount") or 0) > 0:
@@ -496,8 +496,6 @@ async def complete_onboarding(onboarding_id: str, request: Request):
     academic_year = app.get("academic_year") or request_session(request) or await active_session()
     manual_no = str(body.get("admission_number") or "").strip()
     if manual_no:
-        if user["role"] != UserRole.ADMIN:
-            raise HTTPException(status_code=403, detail="Only an admin can set an admission number by hand.")
         if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9/\-_.]{1,29}", manual_no):
             raise HTTPException(status_code=400, detail="Admission number can use letters, digits and / - _ . only (2-30 characters).")
         if await db.students.find_one({"admission_number": {"$regex": f"^{_re.escape(manual_no)}$", "$options": "i"}}, {"_id": 1}):

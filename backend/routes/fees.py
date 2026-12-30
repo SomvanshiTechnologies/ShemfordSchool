@@ -1530,7 +1530,7 @@ async def pay_fee(request: Request):
     ledger_ids = body.get("ledger_ids")  # optional list of specific entry IDs
     # Partial payment — only valid when ledger_ids contains exactly one entry.
     partial_amount = body.get("amount")
-    # Optional back-dated payment date (admin only). Must not be in the future.
+    # Optional back-dated payment date (admin or accountant). Must not be in the future.
     custom_payment_date = body.get("payment_date")
     # Split payments: { "cash": 1500, "online": 500 } — sums must equal total
     split_payments = body.get("split_payments")
@@ -1545,18 +1545,6 @@ async def pay_fee(request: Request):
             raise HTTPException(status_code=403, detail="Not authorized.")
     elif user["role"] not in [UserRole.ADMIN, UserRole.ACCOUNTANT]:
         raise HTTPException(status_code=403, detail="Insufficient permissions")
-
-    # Accountants may not back-date: their payments are always recorded with today's date.
-    # A date equal to today (server clock or India time) is accepted and ignored, because the
-    # collect dialog sends today's date by default; any other date is refused.
-    if custom_payment_date and user["role"] == UserRole.ACCOUNTANT:
-        from zoneinfo import ZoneInfo
-        today_options = {datetime.now().strftime("%Y-%m-%d"),
-                         datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d")}
-        if str(custom_payment_date)[:10] not in today_options:
-            raise HTTPException(status_code=403, detail="Back-dated payments are not permitted for the Accountant role. "
-                                                        "Payments are recorded with today's date.")
-        custom_payment_date = None
 
     student = await db.students.find_one({"student_id": student_id}, {"_id": 0})
     if not student:

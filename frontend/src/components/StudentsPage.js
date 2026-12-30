@@ -1319,14 +1319,11 @@ const StudentsPage = () => {
                   value={onbAdmNo || onbNextAdmNo}
                   onChange={e => setOnbAdmNo(e.target.value.replace(/[^A-Za-z0-9/\-_.]/g, '').slice(0, 30))}
                   placeholder="Automatic"
-                  disabled={!isAdmin}
                   className="font-mono"
                   data-testid="onb-admission-number"
                 />
                 <p className="text-[11px] text-slate-500">
-                  {isAdmin
-                    ? (onbAdmNo && onbAdmNo !== onbNextAdmNo ? 'Manual number — it must be unique.' : 'Automatic number for this admission. Overwrite it to use your own (it must be unique).')
-                    : 'Automatic number, assigned when the admission is completed.'}
+                  {onbAdmNo && onbAdmNo !== onbNextAdmNo ? 'Manual number — it must be unique.' : 'Automatic number for this admission. Overwrite it to use your own (it must be unique).'}
                 </p>
               </div>
               <div className="grid grid-cols-2 gap-4">
@@ -2123,8 +2120,6 @@ const StudentsPage = () => {
                   onChange={e => setEditData({...editData, admission_number: e.target.value})}
                   placeholder="e.g. SHM/2025/00001"
                   className="font-mono"
-                  disabled={!isAdmin}
-                  title={isAdmin ? undefined : 'Only an admin can change an admission number'}
                 />
               </div>
               <div className="grid grid-cols-2 gap-4">
