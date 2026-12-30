@@ -2138,6 +2138,24 @@ async def update_discount_category(category_id: str, request: Request):
     return out
 
 
+@router.delete("/fees/discount-categories/{category_id}")
+async def delete_discount_category(category_id: str, request: Request):
+    """Remove a category from the dropdown. One that has already been given to a student's fees can't be deleted
+    (the reports group by it) — switch it off instead, which hides it from the dropdown but keeps the history."""
+    user = await require_roles(UserRole.ADMIN)(request)
+    cat = await db.discount_categories.find_one({"category_id": category_id}, {"_id": 0})
+    if not cat:
+        raise HTTPException(status_code=404, detail="Discount category not found")
+    used = await db.student_ledger.count_documents({"concession_category_id": category_id})
+    if used:
+        raise HTTPException(
+            status_code=409,
+            detail=f"'{cat['name']}' is already given on {used} fee entries, so it can't be removed. Switch it off instead — it then disappears from the dropdown but the history stays.")
+    await db.discount_categories.delete_one({"category_id": category_id})
+    await create_audit_log("discount_category", category_id, "delete", {"name": cat["name"]}, user)
+    return {"message": f"Category '{cat['name']}' removed"}
+
+
 @router.get("/fees/concessions")
 async def list_concessions(request: Request):
     await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)

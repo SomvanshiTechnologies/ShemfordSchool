@@ -51,6 +51,7 @@ import {
   DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem,
 } from './ui/dropdown-menu';
 import { useSearchParams } from 'react-router-dom';
+import { DiscountCategoryPicker } from './DiscountCategories';
 import { useAuth } from '../contexts/AuthContext';
 import TransferCertificateDialog from './TransferCertificateDialog';
 
@@ -1703,12 +1704,12 @@ const StudentsPage = () => {
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div>
                       <Label className="text-xs font-bold uppercase tracking-wider">Category</Label>
-                      <Select value={onbDiscount.category_id} onValueChange={v => setOnbDiscount(d => ({ ...d, category_id: v }))}>
-                        <SelectTrigger className="mt-1 h-9" data-testid="onb-discount-category"><SelectValue placeholder="Choose a category" /></SelectTrigger>
-                        <SelectContent>
-                          {onbDiscountCategories.map(c => <SelectItem key={c.category_id} value={c.category_id}>{c.name}</SelectItem>)}
-                        </SelectContent>
-                      </Select>
+                      <DiscountCategoryPicker
+                        value={onbDiscount.category_id}
+                        onChange={v => setOnbDiscount(d => ({ ...d, category_id: v }))}
+                        categories={onbDiscountCategories}
+                        testId="onb-discount-category"
+                      />
                     </div>
                     <div>
                       <Label className="text-xs font-bold uppercase tracking-wider">Discount %</Label>

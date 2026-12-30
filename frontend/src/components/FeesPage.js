@@ -34,6 +34,7 @@ import {
 import { useSearchParams } from 'react-router-dom';
 import { RazorpayCheckout } from './RazorpayCheckout';
 import FeesReports from './FeesReports';
+import { DiscountCategoryPicker, DiscountCategoriesDialog } from './DiscountCategories';
 import { openReceiptTab, RECEIPT_TAB_BLOCKED_MSG } from '../lib/receiptTab';
 
 const FEE_COMPONENTS = [
@@ -188,6 +189,7 @@ const FeesPage = () => {
   const [showConcessionDialog, setShowConcessionDialog] = useState(false);
   const emptyConcessionForm = { student_id: '', concession_percent: '', reason: '', category_id: '' };
   const [concessionForm, setConcessionForm] = useState(emptyConcessionForm);
+  const [showCategoriesDialog, setShowCategoriesDialog] = useState(false);
   const [concessionCategories, setConcessionCategories] = useState(null);   // enabled categories, loaded from the API
   const [discountLocked, setDiscountLocked] = useState(false);   // opened from a student's own page: student is fixed, no search
   const [concessionTried, setConcessionTried] = useState(false);            // show validation only after a submit attempt
@@ -620,6 +622,10 @@ const FeesPage = () => {
       .catch(() => setConcessionCategories([]));
   }, [showConcessionDialog]);
 
+  const reloadConcessionCategories = () => api.get('/fees/discount-categories')
+    .then((res) => setConcessionCategories(Array.isArray(res.data) ? res.data : []))
+    .catch(() => {});
+
   // Opens the discount form for the student whose fees are on screen (admin only; the server enforces it too).
   const openDiscountFor = (sid) => {
     setConcessionForm({ ...emptyConcessionForm, student_id: sid });
@@ -943,6 +949,11 @@ const FeesPage = () => {
             {/* Controls */}
             <div className="flex flex-wrap gap-3 items-center justify-end">
               <div className="flex gap-2">
+                {user?.role === 'admin' && (
+                  <Button variant="outline" size="sm" className="text-xs" onClick={() => setShowCategoriesDialog(true)} data-testid="discount-categories-btn">
+                    Discount Categories
+                  </Button>
+                )}
                 <Button
                   variant="outline" size="sm"
                   className="text-xs"
@@ -2193,6 +2204,8 @@ const FeesPage = () => {
         </DialogContent>
       </Dialog>
 
+      <DiscountCategoriesDialog open={showCategoriesDialog} onOpenChange={(open) => { setShowCategoriesDialog(open); if (!open) reloadConcessionCategories(); }} />
+
       {/* Concession Dialog */}
       <Dialog open={showConcessionDialog} onOpenChange={(open) => { setShowConcessionDialog(open); if (!open) { setConcessionForm(emptyConcessionForm); setConcessionStudentSearch(''); setDiscountLocked(false); } }}>
         <DialogContent className="max-w-md">
@@ -2242,18 +2255,14 @@ const FeesPage = () => {
             </div>
             <div>
               <Label className="text-xs font-bold uppercase tracking-wider">Discount Category <span className="text-red-500">*</span></Label>
-              <Select value={concessionForm.category_id} onValueChange={v => setConcessionForm(f => ({ ...f, category_id: v }))}>
-                <SelectTrigger className="mt-1 h-9" data-testid="concession-category">
-                  <SelectValue placeholder={concessionCategories === null ? 'Loading categories…' : 'Choose a category'} />
-                </SelectTrigger>
-                <SelectContent>
-                  {(concessionCategories || []).map(c => (
-                    <SelectItem key={c.category_id} value={c.category_id}>{c.name}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <DiscountCategoryPicker
+                value={concessionForm.category_id}
+                onChange={v => setConcessionForm(f => ({ ...f, category_id: v }))}
+                categories={concessionCategories}
+                testId="concession-category"
+              />
               {concessionCategories !== null && concessionCategories.length === 0 && (
-                <p className="text-[11px] text-amber-700 mt-1">No discount categories are enabled. Enable one in Fee Config first.</p>
+                <p className="text-[11px] text-amber-700 mt-1">No discount categories are enabled. Add or switch one on in Fee Config.</p>
               )}
               {concessionTried && !concessionForm.category_id && concessionCategories?.length > 0 && (
                 <p className="text-[11px] text-red-600 mt-1" data-testid="concession-category-error">Choose a discount category.</p>
