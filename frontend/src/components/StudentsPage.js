@@ -2,7 +2,7 @@
 import api from '../lib/api';
 import { openReceiptTab, RECEIPT_TAB_BLOCKED_MSG } from '../lib/receiptTab';
 import { downloadBlobResponse } from '../lib/download';
-import { getCached, setCached } from '../lib/pageCache';
+import { getCached, setCached, invalidatePrefix } from '../lib/pageCache';
 import { copyText } from '../lib/clipboard';
 import { useSession } from '../contexts/SessionContext';
 import { PAYMENT_METHODS, fetchPaymentMethods } from '../lib/paymentMethods';
@@ -149,15 +149,23 @@ const StudentsPage = () => {
   const [onbLoading, setOnbLoading] = useState(false);
   const [onbErrors, setOnbErrors] = useState({});
   const [onbSkipDocs, setOnbSkipDocs] = useState(false);
-  // Optional discount given at admission (admin only): a % off every unpaid fee of the new student
-  const [onbDiscount, setOnbDiscount] = useState({ category_id: '', percent: '', reason: '' });
+  // Admission number: blank = the next automatic number (shown as a hint); an admin may type their own
+  const [onbAdmNo, setOnbAdmNo] = useState('');
+  const [onbNextAdmNo, setOnbNextAdmNo] = useState('');
+  // Optional discount given at admission (admin only): a fixed rupee amount off the new student's unpaid fees
+  const [onbDiscount, setOnbDiscount] = useState({ category_id: '', amount: '', reason: '' });
   const [onbDiscountCategories, setOnbDiscountCategories] = useState([]);
-  const onbDiscPct = isAdmin ? Math.min(100, Math.max(0, parseFloat(onbDiscount.percent) || 0)) : 0;
+  const onbDiscAmt = isAdmin ? Math.max(0, parseFloat(onbDiscount.amount) || 0) : 0;
   useEffect(() => {
     if (!isAdmin || onbStep !== 4) return;
     api.get('/fees/discount-categories').then(r => setOnbDiscountCategories(Array.isArray(r.data) ? r.data : [])).catch(() => setOnbDiscountCategories([]));
   }, [isAdmin, onbStep]);
-  const onbAdmissionDue = (fee) => Math.round(((fee || 0) * (1 - onbDiscPct / 100)) * 100) / 100;
+  // the fixed discount comes off the earliest dues first, so the admission-time payable drops by the whole amount (down to 0)
+  useEffect(() => {
+    if (!showOnboarding) return;
+    api.get('/onboarding/next-admission-number').then(r => setOnbNextAdmNo(r.data?.admission_number || '')).catch(() => setOnbNextAdmNo(''));
+  }, [showOnboarding]);
+  const onbAdmissionDue = (fee) => Math.round(Math.max(0, (fee || 0) - onbDiscAmt) * 100) / 100;
   const [onbPayment, setOnbPayment] = useState({ method: 'cash', transaction_id: '', remarks: '', split_cash: '', split_online: '', partial_amount: '' });
   const [onbPaymentLoading, setOnbPaymentLoading] = useState(false);
   // Payment methods come from the DB (admin-configurable); the static list is the
@@ -255,7 +263,8 @@ const StudentsPage = () => {
   // ===== ONBOARDING WIZARD =====
   const resetOnboarding = () => {
     setOnbStep(1);
-    setOnbDiscount({ category_id: '', percent: '', reason: '' });
+    setOnbAdmNo('');
+    setOnbDiscount({ category_id: '', amount: '', reason: '' });
     setOnbId(null);
     setOnbData({
       first_name: '', last_name: '', email: '', phone: '',
@@ -409,7 +418,7 @@ const StudentsPage = () => {
     setOnbLoading(true);
     try {
       // 1. Complete the onboarding → creates student + ledger entries
-      if (onbDiscPct > 0 && !onbDiscount.category_id) {
+      if (onbDiscAmt > 0 && !onbDiscount.category_id) {
         toast.error('Choose a discount category');
         setOnbLoading(false);
         onbInFlight.current = false;
@@ -417,7 +426,8 @@ const StudentsPage = () => {
       }
       const res = await api.post(`/onboarding/${onbId}/complete`, {
         admin_override: onbSkipDocs,
-        ...(onbDiscPct > 0 ? { discount: { category_id: onbDiscount.category_id, percent: onbDiscPct, reason: onbDiscount.reason } } : {}),
+        ...(onbAdmNo.trim() && onbAdmNo.trim() !== onbNextAdmNo ? { admission_number: onbAdmNo.trim() } : {}),
+        ...(onbDiscAmt > 0 ? { discount: { category_id: onbDiscount.category_id, amount: onbDiscAmt, reason: onbDiscount.reason } } : {}),
       });
       const admissionResult = res.data;
 
@@ -625,7 +635,13 @@ const StudentsPage = () => {
       if (editData[field]?.trim() && !tenDigits(editData[field])) { toast.error(`${label} must be 10 digits`); return; }
     }
     try {
-      await api.put(`/students/${selectedStudent.student_id}`, editData);
+      const res = await api.put(`/students/${selectedStudent.student_id}`, editData);
+      const saved = res.data && res.data.student_id ? res.data : { ...selectedStudent, ...editData };
+      // Show the change at once (list row + open student), then reload from the server in the background.
+      setStudents(list => list.map(st => (st.student_id === saved.student_id ? { ...st, ...saved } : st)));
+      setSelectedStudent(cur => (cur && cur.student_id === saved.student_id ? { ...cur, ...saved } : cur));
+      invalidatePrefix('students:');
+      invalidatePrefix('fees:');
       toast.success('Student updated successfully');
       setShowEditDialog(false);
       fetchStudents(page, searchTerm);
@@ -1297,6 +1313,22 @@ const StudentsPage = () => {
           {/* Step 1: Student Details */}
           {onbStep === 1 && (
             <div className="grid gap-4">
+              <div className="space-y-1" data-testid="onb-admission-number-field">
+                <Label>Admission Number</Label>
+                <Input
+                  value={onbAdmNo || onbNextAdmNo}
+                  onChange={e => setOnbAdmNo(e.target.value.replace(/[^A-Za-z0-9/\-_.]/g, '').slice(0, 30))}
+                  placeholder="Automatic"
+                  disabled={!isAdmin}
+                  className="font-mono"
+                  data-testid="onb-admission-number"
+                />
+                <p className="text-[11px] text-slate-500">
+                  {isAdmin
+                    ? (onbAdmNo && onbAdmNo !== onbNextAdmNo ? 'Manual number — it must be unique.' : 'Automatic number for this admission. Overwrite it to use your own (it must be unique).')
+                    : 'Automatic number, assigned when the admission is completed.'}
+                </p>
+              </div>
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-1">
                   <Label>First Name <span className="text-red-500">*</span></Label>
@@ -1674,8 +1706,8 @@ const StudentsPage = () => {
                         <td className="px-3 py-2" colSpan={3}>Total Due at Admission</td>
                         <td className="px-3 py-2 text-right text-slate-900 text-lg">
                           Rs.{onbAdmissionDue(onbFeeData.admission_time_fee).toLocaleString()}
-                          {onbDiscPct > 0 && (
-                            <span className="block text-[10px] font-normal text-green-700">after {onbDiscPct}% discount (was Rs.{(onbFeeData.admission_time_fee||0).toLocaleString()})</span>
+                          {onbDiscAmt > 0 && (
+                            <span className="block text-[10px] font-normal text-green-700">after Rs.{onbDiscAmt.toLocaleString()} discount (was Rs.{(onbFeeData.admission_time_fee||0).toLocaleString()})</span>
                           )}
                         </td>
                       </tr>
@@ -1699,7 +1731,7 @@ const StudentsPage = () => {
               {isAdmin && onbFeeData.fee_breakdown?.length > 0 && (
                 <div className="border border-slate-200 rounded-2xl p-4 space-y-3" data-testid="onb-discount">
                   <p className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                    Discount <span className="font-normal normal-case text-slate-400">(optional — takes a % off all this student's fees)</span>
+                    Discount <span className="font-normal normal-case text-slate-400">(optional — a fixed amount off this student's fees)</span>
                   </p>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div>
@@ -1712,10 +1744,14 @@ const StudentsPage = () => {
                       />
                     </div>
                     <div>
-                      <Label className="text-xs font-bold uppercase tracking-wider">Discount %</Label>
-                      <Input type="number" min="0" max="100" className="mt-1 h-9 text-sm" placeholder="0"
-                        value={onbDiscount.percent} onChange={e => setOnbDiscount(d => ({ ...d, percent: e.target.value }))}
-                        data-testid="onb-discount-percent" />
+                      <Label className="text-xs font-bold uppercase tracking-wider">Discount Amount (₹)</Label>
+                      <div className="relative mt-1">
+                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-slate-400 pointer-events-none">Rs.</span>
+                        <Input type="text" inputMode="decimal" className="h-9 text-sm pl-9" placeholder="0"
+                          value={onbDiscount.amount}
+                          onChange={e => { const x = e.target.value.replace(/[^0-9.]/g, ''); const i = x.indexOf('.'); setOnbDiscount(d => ({ ...d, amount: i < 0 ? x : x.slice(0, i + 1) + x.slice(i + 1).replace(/\./g, '') })); }}
+                          data-testid="onb-discount-amount" />
+                      </div>
                     </div>
                     <div>
                       <Label className="text-xs font-bold uppercase tracking-wider">Reason</Label>
@@ -2087,6 +2123,8 @@ const StudentsPage = () => {
                   onChange={e => setEditData({...editData, admission_number: e.target.value})}
                   placeholder="e.g. SHM/2025/00001"
                   className="font-mono"
+                  disabled={!isAdmin}
+                  title={isAdmin ? undefined : 'Only an admin can change an admission number'}
                 />
               </div>
               <div className="grid grid-cols-2 gap-4">

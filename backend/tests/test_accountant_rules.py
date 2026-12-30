@@ -106,7 +106,7 @@ def test_upgradation_approval_stays_with_admin():
 @pytest.mark.anyio
 async def test_concession_refused_for_accountant_but_reaches_logic_for_admin(monkeypatch):
     monkeypatch.setattr(fees, "db", _Db(student=None))
-    body = {"student_id": "stu_1", "concession_percent": 10}
+    body = {"student_id": "stu_1", "concession_amount": 100}
     as_role(monkeypatch, fees, UserRole.ACCOUNTANT)
     with pytest.raises(HTTPException) as e:
         await fees.apply_concession(FakeRequest(body))

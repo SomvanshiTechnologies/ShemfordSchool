@@ -19,6 +19,7 @@ from fastapi import APIRouter, HTTPException, Request
 from typing import Optional
 from datetime import datetime, timezone
 import secrets
+import re as _re
 
 from database import db
 from models import (
@@ -270,6 +271,36 @@ async def set_onboarding_class(onboarding_id: str, request: Request):
 # Step 3: Document upload
 # ─────────────────────────────────────────────────────────────────────────────
 
+async def _bump_admission_counter(session: str, number: str):
+    """A hand-typed number from the session's own series (e.g. 260150) moves the automatic counter past it, so the
+    next automatic number can never collide with it."""
+    m = _re.match(r"^(\d{4})-\d{4}$", session or "")
+    if not m:
+        return
+    year = int(m.group(1))
+    mm = _re.fullmatch(rf"{year % 100:02d}(\d{{4}})", number)
+    if mm:
+        await db.counters.update_one({"_id": f"admission_{year}"},
+                                     [{"$set": {"seq": {"$max": [{"$ifNull": ["$seq", 0]}, int(mm.group(1)), 100]}}}], upsert=True)
+
+
+@router.get("/onboarding/next-admission-number")
+async def next_admission_number(request: Request):
+    """The number the next admission in the selected session would get (shown on the admission form; not reserved)."""
+    await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
+    session = request_session(request) or await active_session()
+    m = _re.match(r"^(\d{4})-\d{4}$", session or "")
+    year = int(m.group(1)) if m else datetime.now().year
+    from auth_utils import ADMISSION_SERIAL_START
+    c = await db.counters.find_one({"_id": f"admission_{year}"}, {"_id": 0, "seq": 1})
+    seq = max((c or {}).get("seq", 0), ADMISSION_SERIAL_START - 1) + 1
+    number = f"{year % 100:02d}{seq:04d}"
+    while await db.students.find_one({"admission_number": number}, {"_id": 1}):
+        seq += 1
+        number = f"{year % 100:02d}{seq:04d}"
+    return {"admission_number": number, "session": session}
+
+
 @router.get("/onboarding/{onboarding_id}/documents/required")
 async def get_required_documents(onboarding_id: str, request: Request):
     await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
@@ -408,15 +439,14 @@ async def complete_onboarding(onboarding_id: str, request: Request):
     body = await request.json()
     admin_override = body.get("admin_override", False)
 
-    # Optional discount given at admission ({"category_id", "percent", "reason"}). Admin-only, like the Apply Discount
+    # Optional discount given at admission ({"category_id", "amount" (rupees), "reason"}). Admin-only, like the Apply Discount
     # form, and checked BEFORE anything is created so a bad value never leaves a half-admitted student.
     discount = body.get("discount") or None
     discount_category = None
-    if discount and float(discount.get("percent") or 0) > 0:
+    if discount and float(discount.get("amount") or 0) > 0:
         if user["role"] != UserRole.ADMIN:
             raise HTTPException(status_code=403, detail="Discounts can only be given by an admin.")
-        if not (0 < float(discount["percent"]) <= 100):
-            raise HTTPException(status_code=400, detail="Discount must be between 0 and 100%")
+        discount["amount"] = round(float(discount["amount"]), 2)
         discount_category = await _require_active_category(discount.get("category_id"))
     else:
         discount = None
@@ -462,9 +492,20 @@ async def complete_onboarding(onboarding_id: str, request: Request):
                 if current >= s.get("capacity", 40) and not admin_override:
                     raise HTTPException(status_code=400, detail="Section is full. Use admin_override if needed.")
 
-    # Generate admission number
+    # Admission number: the next automatic one, unless an admin typed their own
     academic_year = app.get("academic_year") or request_session(request) or await active_session()
-    admission_number = await generate_admission_number(academic_year)
+    manual_no = str(body.get("admission_number") or "").strip()
+    if manual_no:
+        if user["role"] != UserRole.ADMIN:
+            raise HTTPException(status_code=403, detail="Only an admin can set an admission number by hand.")
+        if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9/\-_.]{1,29}", manual_no):
+            raise HTTPException(status_code=400, detail="Admission number can use letters, digits and / - _ . only (2-30 characters).")
+        if await db.students.find_one({"admission_number": {"$regex": f"^{_re.escape(manual_no)}$", "$options": "i"}}, {"_id": 1}):
+            raise HTTPException(status_code=409, detail=f"Admission number {manual_no} already belongs to another student.")
+        admission_number = manual_no
+        await _bump_admission_counter(academic_year, manual_no)
+    else:
+        admission_number = await generate_admission_number(academic_year)
     # Past (archived) years are read-only — can't admit into a closed session.
     await ensure_session_writable(academic_year)
 
@@ -515,8 +556,8 @@ async def complete_onboarding(onboarding_id: str, request: Request):
     discount_entries = 0
     if discount:
         discount_entries = await apply_concession_to_student(
-            student_obj.student_id, float(discount["percent"]),
-            (discount.get("reason") or "").strip() or "Admission discount", discount_category, user)
+            student_obj.student_id, discount["amount"],
+            (discount.get("reason") or "").strip() or "Admission discount", discount_category, user, strict=False)
 
     # Create / link parent user account
     parent_account = None
@@ -621,7 +662,7 @@ async def complete_onboarding(onboarding_id: str, request: Request):
         "stream": app.get("stream"),
         "academic_year": academic_year,
         "ledger_entries": ledger_count,
-        **({"discount_percent": float(discount["percent"]), "discount_category": discount_category["name"],
+        **({"discount_amount": discount["amount"], "discount_category": discount_category["name"],
             "discount_entries": discount_entries} if discount else {}),
     }, user)
 

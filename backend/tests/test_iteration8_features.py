@@ -129,10 +129,10 @@ class TestFeesConcession:
         test_student = students[0]
         student_id = test_student["student_id"]
         
-        # Apply 15% concession
+        # Apply a fixed Rs.500 concession
         concession_data = {
             "student_id": student_id,
-            "concession_percent": 15,
+            "concession_amount": 500,
             "reason": "TEST_Merit Scholarship"
         }
         
@@ -141,7 +141,7 @@ class TestFeesConcession:
         assert response.status_code == 200, f"Apply concession failed: {response.text}"
         data = response.json()
         assert "installments_updated" in data
-        print(f"✓ Applied 15% concession to student {student_id}, {data['installments_updated']} installments updated")
+        print(f"✓ Applied Rs.500 concession to student {student_id}, {data['installments_updated']} installments updated")
     
     def test_get_concessions_list(self, admin_headers):
         """GET /api/fees/concessions - list active concessions"""

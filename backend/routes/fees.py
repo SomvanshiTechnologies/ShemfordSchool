@@ -1983,60 +1983,87 @@ async def apply_concession(request: Request):
     body = await request.json()
 
     student_id = body.get("student_id")
-    concession_percent = float(body.get("concession_percent", 0))
+    try:
+        amount = round(float(body.get("concession_amount", 0)), 2)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Enter the discount as an amount in rupees.")
     reason = body.get("reason", "Scholarship/Concession")
     components = body.get("components")  # None = all pending; or list like ["tuition"]
 
-    if not (0 <= concession_percent <= 100):
-        raise HTTPException(status_code=400, detail="Concession must be 0–100%")
+    if amount <= 0:
+        raise HTTPException(status_code=400, detail="Enter a discount amount greater than 0.")
     category = await _require_active_category(body.get("category_id"))
 
     student = await db.students.find_one({"student_id": student_id}, {"_id": 0})
     if not student:
         raise HTTPException(status_code=404, detail="Student not found")
 
-    updated = await apply_concession_to_student(student_id, concession_percent, reason, category, user, components)
-    return {"message": f"{concession_percent}% concession applied to {updated} entries", "entries_updated": updated}
+    updated = await apply_concession_to_student(student_id, amount, reason, category, user, components)
+    return {"message": f"Discount of Rs.{amount:,.2f} applied", "entries_updated": updated}
 
 
-async def apply_concession_to_student(student_id, concession_percent, reason, category, user, components=None) -> int:
-    """Take `concession_percent` off every unpaid fee of the student (shared by the Apply Discount form and the
-    new-admission flow). The caller has already checked the role and the category. Returns the entries changed."""
-    q = {"student_id": student_id, "status": {"$in": ["pending", "overdue"]}}
+async def apply_concession_to_student(student_id, amount, reason, category, user, components=None, strict=True) -> int:
+    """Take a FIXED rupee `amount` off the student's unpaid fees (shared by the Apply Discount form and the
+    new-admission flow). The amount comes off the earliest dues first (due date, then the usual fee order), each fee
+    only down to zero, so "total fees 20,000 - discount 2,000 = payable 18,000". An existing sibling discount is kept
+    and the amount comes off what is left; any earlier admin discount is replaced. The caller has already checked the
+    role and the category. `strict` rejects an amount larger than the unpaid fees; otherwise it is capped. Returns the
+    number of entries changed."""
+    # also revisit fees an earlier discount reduced to zero (marked waived by it), so a smaller discount can restore them
+    q = {"student_id": student_id, "$or": [{"status": {"$in": ["pending", "overdue"]}},
+                                            {"status": "waived", "concession_waived": True}]}
     if components:
         q["fee_component"] = {"$in": components}
 
-    pending = await db.student_ledger.find(q, {"_id": 0}).to_list(200)
+    pending = await db.student_ledger.find(q, {"_id": 0}).to_list(500)
+
+    def _rank(e):
+        comp = e.get("fee_component") or ""
+        return _RECEIPT_FEE_ORDER.index(comp) if comp in _RECEIPT_FEE_ORDER else len(_RECEIPT_FEE_ORDER)
+    pending.sort(key=lambda e: (str(e.get("due_date") or "9999-99-99")[:10], _rank(e), str(e.get("month") or "")))
+
+    def _sibling_part(e):
+        c = float(e.get("concession_amount", 0) or 0)
+        return c if ("sibling" in (e.get("concession_reason") or "").lower() and c > 0) else 0.0
+
+    total_base = round(sum(float(e["gross_amount"]) - _sibling_part(e) for e in pending), 2)
+    if strict and amount > total_base + 0.001:
+        raise HTTPException(status_code=400, detail=f"The discount (Rs.{amount:,.2f}) is more than the unpaid fees (Rs.{total_base:,.2f}).")
+    left = min(amount, total_base)
+
     ops = []
+    now_iso = datetime.now(timezone.utc).isoformat()
     for entry in pending:
-        existing_conc = entry.get("concession_amount", 0)
+        gross = float(entry["gross_amount"])
+        sib = _sibling_part(entry)
+        take = round(min(left, gross - sib), 2)
+        left = round(left - take, 2)
+        total_conc = round(sib + take, 2)
         existing_reason = entry.get("concession_reason") or ""
-        gross = entry["gross_amount"]
-
-        # (#1) Preserve existing sibling discount — stack admin concession on top of it
-        if "sibling" in existing_reason.lower() and existing_conc > 0:
-            base_after_sibling = gross - existing_conc
-            admin_conc = round(base_after_sibling * concession_percent / 100, 2)
-            total_conc = min(existing_conc + admin_conc, gross)
-            combined_reason = f"{existing_reason} + {reason}"
-        else:
-            total_conc = round(gross * concession_percent / 100, 2)
-            combined_reason = reason
-
-        new_net = max(0, gross - total_conc + entry.get("late_fee_applied", 0))
+        combined_reason = (f"{existing_reason} + {reason}" if sib and take else existing_reason if sib else reason) if (sib or take) else ""
+        new_net = max(0, gross - total_conc + float(entry.get("late_fee_applied", 0) or 0))
+        # A fee discounted down to nothing (and not part-paid) is settled by the discount: mark it waived rather than
+        # leaving a Rs.0 fee overdue. A later, smaller discount puts it back to pending.
+        fully_waived = new_net <= 0 and float(entry.get("amount_paid", 0) or 0) <= 0
+        status_set = {}
+        if fully_waived:
+            status_set = {"status": "waived", "concession_waived": True}
+        elif entry.get("concession_waived"):
+            status_set = {"status": "pending", "concession_waived": False}
         ops.append(UpdateOne(
             {"ledger_id": entry["ledger_id"]},
             {"$set": {
+                **status_set,
                 "concession_amount": total_conc,
                 "concession_reason": combined_reason,
                 "net_amount": new_net,
                 # keep the balance in step with the new net, otherwise reports overstate what is owed until the
                 # student's ledger is next opened
                 "remaining_balance": round(max(new_net - float(entry.get("amount_paid", 0) or 0), 0), 2),
-                "concession_applied_at": datetime.now(timezone.utc).isoformat(),
-                "concession_category": category["name"],
-                "concession_category_id": category["category_id"],
-                "concession_category_sibling": bool(category.get("counts_as_sibling")),
+                "concession_applied_at": now_iso,
+                "concession_category": category["name"] if take else entry.get("concession_category"),
+                "concession_category_id": category["category_id"] if take else entry.get("concession_category_id"),
+                "concession_category_sibling": bool(category.get("counts_as_sibling")) if take else entry.get("concession_category_sibling", False),
             }}
         ))
     if ops:
@@ -2044,7 +2071,7 @@ async def apply_concession_to_student(student_id, concession_percent, reason, ca
     updated = len(ops)
 
     await create_audit_log("concession", student_id, "apply_concession", {
-        "percent": concession_percent, "reason": reason, "entries": updated,
+        "amount": amount, "reason": reason, "entries": updated,
         "category": category["name"], "category_id": category["category_id"],
     }, user)
     return updated

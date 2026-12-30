@@ -187,7 +187,7 @@ const FeesPage = () => {
   // Concessions
   const [concessions, setConcessions] = useState([]);
   const [showConcessionDialog, setShowConcessionDialog] = useState(false);
-  const emptyConcessionForm = { student_id: '', concession_percent: '', reason: '', category_id: '' };
+  const emptyConcessionForm = { student_id: '', concession_amount: '', reason: '', category_id: '' };
   const [concessionForm, setConcessionForm] = useState(emptyConcessionForm);
   const [showCategoriesDialog, setShowCategoriesDialog] = useState(false);
   const [concessionCategories, setConcessionCategories] = useState(null);   // enabled categories, loaded from the API
@@ -638,8 +638,8 @@ const FeesPage = () => {
   const applyConcession = async () => {
     setConcessionTried(true);
     if (!concessionForm.student_id) { toast.error('Select a student'); return; }
-    const pct = parseFloat(concessionForm.concession_percent);
-    if (!(pct > 0 && pct <= 100)) { toast.error('Enter a concession between 0 and 100%'); return; }
+    const amt = parseFloat(concessionForm.concession_amount);
+    if (!(amt > 0)) { toast.error('Enter the discount amount in rupees'); return; }
     if (!concessionForm.category_id) { toast.error('Choose a discount category'); return; }
     if (!(concessionCategories || []).some((c) => c.category_id === concessionForm.category_id)) {
       toast.error('That discount category is no longer available. Choose another.');
@@ -650,7 +650,7 @@ const FeesPage = () => {
     try {
       const res = await api.post('/fees/concession', {
         student_id: concessionForm.student_id,
-        concession_percent: pct,
+        concession_amount: amt,
         reason: concessionForm.reason || 'Scholarship/Concession',
         category_id: concessionForm.category_id,
       });
@@ -2269,14 +2269,42 @@ const FeesPage = () => {
               )}
             </div>
             <div>
-              <Label className="text-xs font-bold uppercase tracking-wider">Concession % (0–100)</Label>
-              <Input
-                type="number" min={0} max={100}
-                className="mt-1 h-9 text-sm"
-                value={concessionForm.concession_percent}
-                onChange={e => setConcessionForm(f => ({ ...f, concession_percent: e.target.value }))}
-                data-testid="concession-percent"
-              />
+              <Label className="text-xs font-bold uppercase tracking-wider">Discount Amount (₹)</Label>
+              <div className="relative mt-1">
+                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-slate-400 pointer-events-none">Rs.</span>
+                <Input
+                  type="text" inputMode="decimal" placeholder="0"
+                  className="h-9 text-sm pl-9"
+                  value={concessionForm.concession_amount}
+                  onChange={e => {
+                    const x = e.target.value.replace(/[^0-9.]/g, '');
+                    const i = x.indexOf('.');
+                    setConcessionForm(f => ({ ...f, concession_amount: i < 0 ? x : x.slice(0, i + 1) + x.slice(i + 1).replace(/\./g, '') }));
+                  }}
+                  data-testid="concession-amount"
+                />
+              </div>
+              {(() => {
+                // Same basis as the server: unpaid fees before any earlier admin discount (a new discount replaces it);
+                // a sibling discount stays.
+                const mine = studentLedger?.student?.student_id === concessionForm.student_id;
+                const ents = mine ? ['one_time', 'yearly', 'monthly'].flatMap(k => studentLedger?.ledger?.[k] || [])
+                  .filter(e => e.status === 'pending' || e.status === 'overdue') : [];
+                if (!ents.length) return <p className="text-[11px] text-slate-400 mt-1">A fixed amount taken off the student's unpaid fees, earliest dues first.</p>;
+                const sib = (e) => (/sibling/i.test(e.concession_reason || '') && e.concession_amount > 0 ? Number(e.concession_amount) : 0);
+                const base = ents.reduce((t, e) => t + Number(e.gross_amount || 0) - sib(e), 0);
+                const earlier = ents.reduce((t, e) => t + Number(e.concession_amount || 0) - sib(e), 0);
+                const amt = parseFloat(concessionForm.concession_amount) || 0;
+                const inr = (n) => Number(n).toLocaleString('en-IN');
+                return (
+                  <div className={`text-[11px] mt-1 ${amt > base ? 'text-red-600' : 'text-slate-500'}`} data-testid="concession-preview">
+                    {amt > base
+                      ? <p>More than the unpaid fees (Rs.{inr(base)}).</p>
+                      : <p>Unpaid fees Rs.{inr(base)} − Rs.{inr(amt)} = Rs.{inr(base - amt)} payable</p>}
+                    {earlier > 0 && <p className="text-amber-700">This replaces the earlier discount of Rs.{inr(earlier)}.</p>}
+                  </div>
+                );
+              })()}
             </div>
             <div>
               <Label className="text-xs font-bold uppercase tracking-wider">Reason</Label>
@@ -2347,86 +2375,36 @@ const FeesPage = () => {
 
 // ─── Fee Type Dropdown (Monthly / Yearly) ────────────────────────────────────
 
-// Sibling discount with two synchronized inputs, Amount (₹) and Percentage (%). Typing in either one recalculates the other in real
-// time from the fee it applies to; the field edited last is the source, so changing the fee above keeps what the admin typed and
-// recalculates the other. Typing the amount never goes through a rounded percentage, so it is saved exactly as entered. Only the rupee
-// amount is stored and used in the fee calculation (once), exactly as before.
+// Sibling discount: a fixed amount in rupees only (no percentage), never more than the fee it applies to.
 const SiblingDiscountField = ({ label, baseLabel, base, amount, onAmountChange, disabled, title, testId }) => {
   const baseNum = Number(base) || 0;
-  const round2 = (n) => Math.round(n * 100) / 100;
-  const num = (t) => parseFloat(t) || 0;
   const clean = (t) => { const x = String(t).replace(/[^0-9.]/g, ''); const i = x.indexOf('.'); return i < 0 ? x : x.slice(0, i + 1) + x.slice(i + 1).replace(/\./g, ''); };
-  const pctFrom = (a, b) => (b > 0 && a > 0 ? String(round2(a / b * 100)) : '');
-  const [amtText, setAmtText] = useState(Number(amount) > 0 ? String(amount) : '');
-  const [pctText, setPctText] = useState(pctFrom(Number(amount) || 0, baseNum));
-  const source = useRef('amount');                 // which field was edited last: 'amount' | 'percent'
+  const [text, setText] = useState(Number(amount) > 0 ? String(amount) : '');
 
-  // the amount was changed from outside (another configuration loaded into the dialog)
+  // changed from outside (another configuration loaded into the dialog)
   useEffect(() => {
-    if ((Number(amount) || 0) !== num(amtText)) {
-      source.current = 'amount';
-      setAmtText(Number(amount) > 0 ? String(amount) : '');
-      setPctText(pctFrom(Number(amount) || 0, baseNum));
-    }
+    if ((Number(amount) || 0) !== (parseFloat(text) || 0)) setText(Number(amount) > 0 ? String(amount) : '');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [amount]);
 
-  // the fee changed: keep the field edited last, recalculate the other one
-  useEffect(() => {
-    if (source.current === 'percent') {
-      const a = round2(baseNum * Math.min(100, num(pctText)) / 100);
-      setAmtText(a > 0 ? String(a) : '');
-      if (a !== (Number(amount) || 0)) onAmountChange(a);
-    } else {
-      setPctText(pctFrom(num(amtText), baseNum));
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [baseNum]);
-
-  const onAmt = (e) => {
+  const onChange = (e) => {
     let t = clean(e.target.value);
-    let a = Math.max(0, num(t));
+    let a = Math.max(0, parseFloat(t) || 0);
     if (baseNum > 0 && a > baseNum) { a = baseNum; t = String(baseNum); }       // a discount cannot exceed the fee
-    source.current = 'amount';
-    setAmtText(t);
-    setPctText(pctFrom(a, baseNum));
-    onAmountChange(a);
-  };
-  const onPct = (e) => {
-    let t = clean(e.target.value);
-    if (num(t) > 100) t = '100';
-    source.current = 'percent';
-    setPctText(t);
-    const a = round2(baseNum * Math.max(0, num(t)) / 100);
-    setAmtText(a > 0 ? String(a) : '');
+    setText(t);
     onAmountChange(a);
   };
 
-  const cap = 'text-[10px] font-semibold text-slate-500 mb-0.5';
   return (
     <div>
       <Label className="text-xs font-bold uppercase tracking-wider">{label}</Label>
-      <div className="mt-1 grid grid-cols-2 gap-2">
-        <div>
-          <div className={cap}>Amount (₹)</div>
-          <div className="relative">
-            <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-slate-400 pointer-events-none">Rs.</span>
-            <Input type="text" inputMode="decimal" className="h-8 text-sm pl-8" placeholder="0" disabled={disabled} title={title}
-              value={amtText} onChange={onAmt} data-testid={`${testId}-amount`} />
-          </div>
-        </div>
-        <div>
-          <div className={cap}>Percentage (%)</div>
-          <div className="relative">
-            <Input type="text" inputMode="decimal" className="h-8 text-sm pr-7" placeholder="0" disabled={disabled}
-              title={baseNum <= 0 ? 'The amount is worked out once the fee above is entered' : title}
-              value={pctText} onChange={onPct} data-testid={`${testId}-pct`} />
-            <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-slate-400 pointer-events-none">%</span>
-          </div>
-        </div>
+      <div className="mt-1 relative">
+        <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-slate-400 pointer-events-none">Rs.</span>
+        <Input type="text" inputMode="decimal" className="h-8 text-sm pl-8" placeholder="Amount (₹)" disabled={disabled} title={title}
+          value={text} onChange={onChange} data-testid={`${testId}-amount`} />
       </div>
-      {baseNum <= 0 && (
-        <p className="mt-1 text-[11px] text-amber-600" data-testid={`${testId}-hint`}>{baseLabel} is 0 or empty. Enter it under Fee Components above to calculate the % and amount.</p>
+      {baseNum > 0 && Number(amount) > 0 && (
+        <p className="mt-1 text-[11px] text-slate-500">{baseLabel} Rs.{baseNum.toLocaleString('en-IN')} − Rs.{Number(amount).toLocaleString('en-IN')} = Rs.{(baseNum - Number(amount)).toLocaleString('en-IN')} payable</p>
       )}
     </div>
   );
@@ -2691,7 +2669,7 @@ const LedgerView = ({
                 onClick={() => onApplyDiscount(studentId)} data-testid="apply-discount-btn">
                 Apply Discount
               </Button>
-              <span className="ml-2 text-[11px] text-slate-400">Takes a % off every unpaid fee of this student</span>
+              <span className="ml-2 text-[11px] text-slate-400">A fixed amount off this student's unpaid fees</span>
             </div>
           )}
 

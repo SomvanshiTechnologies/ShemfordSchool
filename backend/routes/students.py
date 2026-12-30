@@ -373,9 +373,25 @@ async def update_student(student_id: str, request: Request):
     await ensure_session_writable(old_student.get("academic_year"))
 
     # Never allow these to be changed via simple update
-    IMMUTABLE = ["student_id", "admission_number", "created_at", "onboarding_id"]
+    IMMUTABLE = ["student_id", "created_at", "onboarding_id"]
     for f in IMMUTABLE:
         body.pop(f, None)
+
+    # The admission number can be corrected by an admin only. It must stay unique across all students.
+    new_adm = body.pop("admission_number", None)
+    new_adm = str(new_adm).strip() if new_adm is not None else None
+    adm_changed = bool(new_adm) and new_adm != (old_student.get("admission_number") or "")
+    if adm_changed:
+        if user["role"] != UserRole.ADMIN:
+            raise HTTPException(status_code=403, detail="Only an admin can change an admission number.")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9/\-_.]{1,29}", new_adm):
+            raise HTTPException(status_code=400, detail="Admission number can use letters, digits and / - _ . only (2-30 characters).")
+        if await db.students.find_one({"admission_number": {"$regex": f"^{re.escape(new_adm)}$", "$options": "i"},
+                                       "student_id": {"$ne": student_id}}, {"_id": 1}):
+            raise HTTPException(status_code=409, detail=f"Admission number {new_adm} already belongs to another student.")
+        body["admission_number"] = new_adm
+    elif new_adm == "":
+        raise HTTPException(status_code=400, detail="Admission number cannot be blank.")
 
     # Phone numbers must be exactly 10 digits. Normalize to digits-only before
     # persisting so the DB never stores an over-/under-length number.
@@ -458,6 +474,11 @@ async def update_student(student_id: str, request: Request):
                                 detail=f"Only an admin can change: {', '.join(blocked)}.")
 
     await db.students.update_one({"student_id": student_id}, {"$set": body})
+    if "admission_number" in body:
+        # fee records carry a copy of the number for reports and receipts — keep them in step
+        await db.student_ledger.update_many({"student_id": student_id}, {"$set": {"admission_number": body["admission_number"]}})
+        await db.fee_payments.update_many({"student_id": student_id, "admission_number": {"$exists": True}},
+                                          {"$set": {"admission_number": body["admission_number"]}})
     updated = await db.students.find_one({"student_id": student_id}, {"_id": 0})
 
     # Keep the linked LOGIN account's email in sync. A login email must be
