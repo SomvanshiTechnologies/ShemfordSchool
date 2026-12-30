@@ -74,23 +74,6 @@ const REQUIRED_DOCUMENTS = [
 ];
 
 // Classes that require stream selection — must match backend CLASSES_WITH_STREAMS exactly
-// The fee table shows a month's tuition and e-learning as ONE line (amounts added together).
-function mergeMonthlyRows(rows) {
-  const out = [];
-  let monthly = null;
-  (rows || []).forEach((r) => {
-    if (r.fee_type === 'monthly' && r.fee_component === 'tuition') {
-      monthly = { ...r, label: /E-Learning/.test(r.label) ? r.label : r.label.replace('Tuition', 'Tuition + E-Learning') };
-      out.push(monthly);
-    } else if (r.fee_type === 'monthly' && r.fee_component === 'e_learning' && monthly && (monthly.month || '') === (r.month || '')) {
-      ['gross_amount', 'discount_amount', 'net_amount', 'sibling_discount_amount'].forEach((k) => { monthly[k] = (monthly[k] || 0) + (r[k] || 0); });
-    } else {
-      out.push(r);
-    }
-  });
-  return out;
-}
-
 const STREAMS_FOR_CLASS = ['11th', '12th'];
 // For 11th/12th the section IS the stream — we override the section options
 // to Science / Humanities instead of using the colour-named sections from
@@ -167,6 +150,10 @@ const StudentsPage = () => {
   const [onbErrors, setOnbErrors] = useState({});
   const [onbSkipDocs, setOnbSkipDocs] = useState(false);
   // Admission number: blank = the next automatic number (shown as a hint); an admin may type their own
+  // Monthly fees collected with the admission: the months the admin has ticked (default: the first month)
+  const [onbMonthOptions, setOnbMonthOptions] = useState([]);
+  const [onbMonths, setOnbMonths] = useState(null);          // null until the fee preview has loaded
+  const [onbPerMonth, setOnbPerMonth] = useState(null);       // what one month costs: { tuition, e_learning, tuition_discount, net }
   // Back-dated admission / payment: any past date can be picked (never a future one)
   const [onbAdmissionDate, setOnbAdmissionDate] = useState(todayISO());
   const [onbPayDate, setOnbPayDate] = useState('');         // blank = follows the admission date
@@ -187,6 +174,28 @@ const StudentsPage = () => {
     if (!showOnboarding) return;
     api.get('/onboarding/next-admission-number').then(r => setOnbNextAdmNo(r.data?.admission_number || '')).catch(() => setOnbNextAdmNo(''));
   }, [showOnboarding]);
+  // Fee step: the server works out the breakdown for the ticked months; the first load fills in the options and the default
+  const loadFeePreview = useCallback(async (months) => {
+    if (!onbId) return;
+    try {
+      const params = { admission_date: onbAdmissionDate, ...(months ? { months: months.length ? months.join(',') : 'none' } : {}) };
+      const res = await api.get(`/onboarding/${onbId}/fee-preview`, { params });
+      setOnbFeeData((d) => (d ? { ...d, fee_breakdown: res.data.fee_breakdown, admission_time_fee: res.data.admission_time_fee, total_annual_fee: res.data.total_annual_fee } : d));
+      setOnbMonthOptions(res.data.month_options || []);
+      setOnbMonths(res.data.selected_months || []);
+      setOnbPerMonth(res.data.per_month || null);
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Could not load the fee preview');
+    }
+  }, [onbId, onbAdmissionDate]);
+  useEffect(() => {
+    if (onbStep === 4 && onbId && onbMonths === null) loadFeePreview(null);
+  }, [onbStep, onbId, onbMonths, loadFeePreview]);
+  const setOnbMonthList = (list) => { const next = [...list].sort(); setOnbMonths(next); loadFeePreview(next); };
+  const toggleOnbMonth = (m) => {
+    const cur = onbMonths || [];
+    setOnbMonthList(cur.includes(m) ? cur.filter(x => x !== m) : [...cur, m]);
+  };
   const onbAdmissionDue = (fee) => Math.round(Math.max(0, (fee || 0) - onbDiscAmt) * 100) / 100;
   const [onbPayment, setOnbPayment] = useState({ method: 'cash', transaction_id: '', remarks: '', split_cash: '', split_online: '', partial_amount: '' });
   const [onbPaymentLoading, setOnbPaymentLoading] = useState(false);
@@ -285,6 +294,9 @@ const StudentsPage = () => {
   // ===== ONBOARDING WIZARD =====
   const resetOnboarding = () => {
     setOnbStep(1);
+    setOnbMonthOptions([]);
+    setOnbMonths(null);
+    setOnbPerMonth(null);
     setOnbAdmissionDate(todayISO());
     setOnbPayDate('');
     setOnbAdmNo('');
@@ -452,6 +464,7 @@ const StudentsPage = () => {
         admin_override: onbSkipDocs,
         ...(onbAdmNo.trim() && onbAdmNo.trim() !== onbNextAdmNo ? { admission_number: onbAdmNo.trim() } : {}),
         admission_date: onbAdmissionDate,
+        ...(onbMonths ? { fees_months: onbMonths } : {}),
         ...(onbDiscAmt > 0 ? { discount: { category_id: onbDiscount.category_id, amount: onbDiscAmt, reason: onbDiscount.reason } } : {}),
       });
       const admissionResult = res.data;
@@ -469,6 +482,7 @@ const StudentsPage = () => {
             transaction_id: onbPayment.transaction_id || undefined,
             remarks: onbPayment.remarks || 'Collected at admission',
             payment_date: onbPayDate || onbAdmissionDate,
+            ...(onbMonths ? { months: onbMonths } : {}),
           };
           // Partial collection — any positive amount below the total due.
           const partial = parseFloat(onbPayment.partial_amount);
@@ -1355,7 +1369,7 @@ const StudentsPage = () => {
               <div className="space-y-1" data-testid="onb-admission-date-field">
                 <Label>Admission Date</Label>
                 <Input type="date" lang="en-IN" max={todayISO()} value={onbAdmissionDate}
-                  onChange={(e) => { setOnbAdmissionDate(clampISODate(e.target.value, { max: todayISO() }) || todayISO()); }}
+                  onChange={(e) => { setOnbAdmissionDate(clampISODate(e.target.value, { max: todayISO() }) || todayISO()); setOnbMonths(null); }}
                   data-testid="onb-admission-date" />
                 <p className="text-[11px] text-slate-500">Today by default. Pick an earlier date to record a back-dated admission.</p>
               </div>
@@ -1699,50 +1713,103 @@ const StudentsPage = () => {
                 </div>
               </div>
 
-              {/* Fee breakdown table */}
-              <div className="border border-slate-200 rounded-2xl overflow-hidden">
+              {/* Fee breakdown: the fixed fees, then the months to collect (tick-boxes, scrolls), then the total */}
+              <div className="border border-slate-200 rounded-2xl overflow-hidden" data-testid="onb-fee-card">
                 <div className="px-3 py-2 bg-slate-50 text-xs font-bold uppercase tracking-wider text-slate-500">
                   Admission Time Fee Breakdown
                 </div>
                 {onbFeeData.fee_breakdown?.length > 0 ? (
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="border-b border-slate-100">
-                        <th className="text-left px-3 py-2 text-[10px] uppercase tracking-wider font-bold text-slate-500">Description</th>
-                        <th className="text-right px-3 py-2 text-[10px] uppercase tracking-wider font-bold text-slate-500">Gross</th>
-                        <th className="text-right px-3 py-2 text-[10px] uppercase tracking-wider font-bold text-slate-500">Discount</th>
-                        <th className="text-right px-3 py-2 text-[10px] uppercase tracking-wider font-bold text-slate-500">Net</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {mergeMonthlyRows(onbFeeData.fee_breakdown).map((fee, idx) => (
-                        <tr key={idx} className="border-b border-slate-50">
-                          <td className="px-3 py-2">
-                            {fee.label}
-                            {fee.sibling_discount_amount > 0 && (
-                              <span className="ml-1 text-[10px] text-blue-600 font-semibold">
-                                (Sibling -Rs.{fee.sibling_discount_amount.toLocaleString()})
-                              </span>
-                            )}
-                          </td>
-                          <td className="px-3 py-2 text-right">Rs.{(fee.gross_amount||0).toLocaleString()}</td>
-                          <td className="px-3 py-2 text-right text-green-600">
-                            {fee.discount_amount > 0 ? `-Rs.${fee.discount_amount.toLocaleString()}` : '—'}
-                          </td>
-                          <td className="px-3 py-2 text-right font-semibold">Rs.{(fee.net_amount||0).toLocaleString()}</td>
+                  <>
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr className="border-b border-slate-100">
+                          <th className="text-left px-3 py-2 text-[10px] uppercase tracking-wider font-bold text-slate-500">Description</th>
+                          <th className="text-right px-3 py-2 text-[10px] uppercase tracking-wider font-bold text-slate-500">Gross</th>
+                          <th className="text-right px-3 py-2 text-[10px] uppercase tracking-wider font-bold text-slate-500">Discount</th>
+                          <th className="text-right px-3 py-2 text-[10px] uppercase tracking-wider font-bold text-slate-500">Net</th>
                         </tr>
-                      ))}
-                      <tr className="bg-slate-50 font-bold">
-                        <td className="px-3 py-2" colSpan={3}>Total Due at Admission</td>
-                        <td className="px-3 py-2 text-right text-slate-900 text-lg">
-                          Rs.{onbAdmissionDue(onbFeeData.admission_time_fee).toLocaleString()}
-                          {onbDiscAmt > 0 && (
-                            <span className="block text-[10px] font-normal text-green-700">after Rs.{onbDiscAmt.toLocaleString()} discount (was Rs.{(onbFeeData.admission_time_fee||0).toLocaleString()})</span>
-                          )}
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {onbFeeData.fee_breakdown.filter(f => f.fee_type !== 'monthly').map((fee, idx) => (
+                          <tr key={idx} className="border-b border-slate-50">
+                            <td className="px-3 py-2">
+                              {fee.label}
+                              {fee.sibling_discount_amount > 0 && (
+                                <span className="ml-1 text-[10px] text-blue-600 font-semibold">
+                                  (Sibling -Rs.{fee.sibling_discount_amount.toLocaleString()})
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-3 py-2 text-right">Rs.{(fee.gross_amount||0).toLocaleString()}</td>
+                            <td className="px-3 py-2 text-right text-green-600">
+                              {fee.discount_amount > 0 ? `-Rs.${fee.discount_amount.toLocaleString()}` : '—'}
+                            </td>
+                            <td className="px-3 py-2 text-right font-semibold">Rs.{(fee.net_amount||0).toLocaleString()}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+
+                    {onbMonthOptions.length > 0 && onbPerMonth && (() => {
+                      const picked = onbMonths || [];
+                      const monthlyTotal = onbFeeData.fee_breakdown.filter(f => f.fee_type === 'monthly').reduce((t, f) => t + (f.net_amount || 0), 0);
+                      const startMonth = onbMonthOptions.find(o => !o.before_admission)?.value;
+                      const quick = 'text-[11px] font-semibold rounded-md border border-slate-200 px-2 py-1 text-slate-600 hover:bg-slate-100';
+                      return (
+                        <div className="border-t border-slate-200" data-testid="onb-months">
+                          <div className="px-3 py-2 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Monthly Fee (Tuition + E-Learning) — tick to collect now</span>
+                            <span className="flex flex-wrap gap-1.5">
+                              <button type="button" className={quick} onClick={() => setOnbMonthList(startMonth ? [startMonth] : [])}>This month</button>
+                              {onbMonthOptions.some(o => o.before_admission) && (
+                                <button type="button" className={quick} onClick={() => setOnbMonthList(onbMonthOptions.filter(o => o.value <= startMonth).map(o => o.value))}>From session start</button>
+                              )}
+                              <button type="button" className={quick} onClick={() => setOnbMonthList(onbMonthOptions.map(o => o.value))}>All</button>
+                              <button type="button" className={quick} onClick={() => setOnbMonthList([])}>None</button>
+                            </span>
+                          </div>
+                          <div className="max-h-56 overflow-y-auto">
+                            <table className="w-full text-sm">
+                              <tbody>
+                                {onbMonthOptions.map(m => {
+                                  const on = picked.includes(m.value);
+                                  return (
+                                    <tr key={m.value} onClick={() => toggleOnbMonth(m.value)}
+                                      className={`border-b border-slate-50 cursor-pointer ${on ? 'bg-orange-50/60' : 'hover:bg-slate-50'}`}>
+                                      <td className="w-9 px-3 py-1.5">
+                                        <input type="checkbox" className="rounded cursor-pointer" checked={on} onChange={() => toggleOnbMonth(m.value)}
+                                          onClick={e => e.stopPropagation()} data-testid={`onb-month-${m.value}`} aria-label={`Collect ${m.label}`} />
+                                      </td>
+                                      <td className="px-2 py-1.5 font-medium">
+                                        {m.label}
+                                        {m.before_admission && <span className="ml-1.5 text-[10px] font-normal text-slate-400">earlier month</span>}
+                                        {onbPerMonth.tuition_discount > 0 && <span className="ml-1.5 text-[10px] font-normal text-blue-600">(sibling -Rs.{onbPerMonth.tuition_discount.toLocaleString()})</span>}
+                                      </td>
+                                      <td className="px-3 py-1.5 text-right font-semibold">Rs.{(onbPerMonth.net || 0).toLocaleString()}</td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                          <div className="px-3 py-2 bg-slate-50 flex justify-between text-sm font-semibold border-t border-slate-100">
+                            <span>{picked.length} month{picked.length === 1 ? '' : 's'} selected</span>
+                            <span>Rs.{monthlyTotal.toLocaleString()}</span>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    <div className="px-3 py-2.5 bg-slate-900 text-white flex items-center justify-between" data-testid="onb-total-due">
+                      <span className="text-sm font-bold">Total Due at Admission</span>
+                      <span className="text-right">
+                        <span className="text-lg font-bold">Rs.{onbAdmissionDue(onbFeeData.admission_time_fee).toLocaleString()}</span>
+                        {onbDiscAmt > 0 && (
+                          <span className="block text-[10px] font-normal text-green-300">after Rs.{onbDiscAmt.toLocaleString()} discount (was Rs.{(onbFeeData.admission_time_fee||0).toLocaleString()})</span>
+                        )}
+                      </span>
+                    </div>
+                  </>
                 ) : (
                   <p className="px-3 py-4 text-sm text-slate-500">
                     No fee configuration found for this class/year. You can still complete admission — fees can be added later.

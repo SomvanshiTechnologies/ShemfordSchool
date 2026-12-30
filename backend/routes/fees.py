@@ -2746,16 +2746,17 @@ def _render_receipt_pdf(receipt_data: dict, position: str = "top"):
     rows = receipt_data["rows"]
     # ── One portrait A4 sheet that can serve TWO students: each receipt is a row [Office Copy | Student Copy], printed on
     # the TOP half, the BOTTOM half, or both halves (the same receipt twice). A half-used sheet can be fed again for the
-    # next student. Every copy is a 10 cm wide x 13.5 cm tall box. The text is scaled to the box width, and shrinks (never below
+    # next student. Every copy is a ~9.7 cm wide x 13.5 cm tall box. The text is scaled to the box width, and shrinks (never below
     # 0.75x) only for a long fee list; a list longer than that collapses into the "+ N more fee line(s)" row.
     buffer = io.BytesIO()
     page_w, page_h = A4
     c = _pdfcanvas.Canvas(buffer, pagesize=A4)
     c.setTitle(f"Fee Receipt {receipt_data['payment_id']}")
 
-    box_w, box_h = 10 * 72 / 2.54, 13.5 * 72 / 2.54                  # 10 cm x 13.5 cm
-    gutter, row_gap = page_w - 2 * box_w - 2 * 8, 16                  # 8 pt side margins; the rest is the gap between copies
-    margin = 8
+    # Printers cannot print to the very edge of the paper (about 4-5 mm is lost), so the outer borders need a clear side
+    # margin of 16 pt (5.6 mm): each copy is then ~9.7 cm wide and 13.5 cm tall.
+    margin, gutter, row_gap = 16, 12, 16
+    box_w, box_h = (page_w - 2 * margin - gutter) / 2, 13.5 * 72 / 2.54
     top_margin = (page_h - 2 * box_h - row_gap) / 2
     base_h = 252 + max(0, len(rows) - 1) * 13.5 + (12 if receipt_data["split_parts"] else 0)
     k = min(1.8, box_w / 274.5, box_h / base_h)
@@ -2782,7 +2783,7 @@ def _render_receipt_pdf(receipt_data: dict, position: str = "top"):
     for row_top in row_tops:
         c.line(mid_x, row_top + 6, mid_x, row_top - box_h - 6)
     if position != "bottom":
-        c.line(margin - 4, mid_y, page_w - margin + 4, mid_y)      # the line between the two students (printed once, with the top half)
+        c.line(margin, mid_y, page_w - margin, mid_y)      # the line between the two students (printed once, with the top half)
     c.setDash()
 
     def _cut_label(x, y, rotate):
