@@ -187,7 +187,7 @@ const FeesPage = () => {
   // Concessions
   const [concessions, setConcessions] = useState([]);
   const [showConcessionDialog, setShowConcessionDialog] = useState(false);
-  const emptyConcessionForm = { student_id: '', concession_amount: '', reason: '', category_id: '' };
+  const emptyConcessionForm = { student_id: '', heads: {}, reason: '', category_id: '' };   // heads: { fee_component: 'amount' }
   const [concessionForm, setConcessionForm] = useState(emptyConcessionForm);
   const [showCategoriesDialog, setShowCategoriesDialog] = useState(false);
   const [concessionCategories, setConcessionCategories] = useState(null);   // enabled categories, loaded from the API
@@ -635,6 +635,50 @@ const FeesPage = () => {
       .catch(() => setConcessionCategories([]));
   }, [showConcessionDialog]);
 
+  const [discountLedger, setDiscountLedger] = useState(null);
+  const [confirmRemoveHead, setConfirmRemoveHead] = useState(null);
+  useEffect(() => {
+    const sid = concessionForm.student_id;
+    if (!showConcessionDialog || !sid) { setDiscountLedger(null); return undefined; }
+    let live = true;
+    api.get(`/fees/ledger/${sid}`).then(r => { if (live) setDiscountLedger(r.data); }).catch(() => { if (live) setDiscountLedger(null); });
+    return () => { live = false; };
+  }, [showConcessionDialog, concessionForm.student_id]);
+
+  // One row per fee head that still has something unpaid. A monthly head is discounted in EVERY unpaid month.
+  const discountHeads = (() => {
+    const L = discountLedger?.ledger;
+    if (!L) return [];
+    const sibPart = (e) => (/sibling/i.test(e.concession_reason || '') && e.concession_amount > 0 ? Number(e.concession_amount) : 0);
+    const map = new Map();
+    ['one_time', 'yearly', 'monthly'].flatMap(k => L[k] || [])
+      .filter(e => e.status === 'pending' || e.status === 'overdue' || (e.status === 'waived' && e.concession_waived))
+      .forEach(e => {
+        const comp = e.fee_component || e.fee_type;
+        const h = map.get(comp) || { comp, monthly: e.fee_type === 'monthly', label: '', count: 0, top: 0, current: 0 };
+        h.label = h.label || (h.monthly ? String(e.description || comp).split(' — ')[0] : String(e.description || comp));
+        h.count += 1;
+        h.top = Math.max(h.top, Number(e.gross_amount || 0) - sibPart(e));
+        h.current = Math.max(h.current, Number(e.concession_amount || 0) - sibPart(e));
+        map.set(comp, h);
+      });
+    return [...map.values()];
+  })();
+
+  const removeHeadDiscount = async (comp) => {
+    try {
+      await api.delete(`/fees/concession/${concessionForm.student_id}`, { params: { fee_component: comp } });
+      toast.success('Discount removed');
+      setConfirmRemoveHead(null);
+      const lr = await api.get(`/fees/ledger/${concessionForm.student_id}`).catch(() => null);
+      if (lr) { setDiscountLedger(lr.data); if (concessionForm.student_id === selectedStudentIdRef.current) setStudentLedger(lr.data); }
+      invalidatePrefix('fees:');
+      fetchAdminData();
+    } catch (e) {
+      toast.error(e.response?.data?.detail || 'Could not remove the discount');
+    }
+  };
+
   const reloadConcessionCategories = () => api.get('/fees/discount-categories')
     .then((res) => setConcessionCategories(Array.isArray(res.data) ? res.data : []))
     .catch(() => {});
@@ -651,8 +695,10 @@ const FeesPage = () => {
   const applyConcession = async () => {
     setConcessionTried(true);
     if (!concessionForm.student_id) { toast.error('Select a student'); return; }
-    const amt = parseFloat(concessionForm.concession_amount);
-    if (!(amt > 0)) { toast.error('Enter the discount amount in rupees'); return; }
+    const discounts = Object.entries(concessionForm.heads || {})
+      .map(([fee_component, v]) => ({ fee_component, amount: parseFloat(v) || 0 }))
+      .filter(d => d.amount > 0);
+    if (!discounts.length) { toast.error('Enter a discount amount against at least one fee'); return; }
     if (!concessionForm.category_id) { toast.error('Choose a discount category'); return; }
     if (!(concessionCategories || []).some((c) => c.category_id === concessionForm.category_id)) {
       toast.error('That discount category is no longer available. Choose another.');
@@ -663,7 +709,7 @@ const FeesPage = () => {
     try {
       const res = await api.post('/fees/concession', {
         student_id: concessionForm.student_id,
-        concession_amount: amt,
+        discounts,
         reason: concessionForm.reason || 'Scholarship/Concession',
         category_id: concessionForm.category_id,
       });
@@ -2224,7 +2270,7 @@ const FeesPage = () => {
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>Apply Fee Concession</DialogTitle>
-            <DialogDescription>Apply a scholarship or concession to the student's pending fee entries.</DialogDescription>
+            <DialogDescription>Take a fixed amount off any fee. It stays on the student until someone removes it here.</DialogDescription>
           </DialogHeader>
           <div className="py-3 space-y-3">
             <div>
@@ -2282,42 +2328,62 @@ const FeesPage = () => {
               )}
             </div>
             <div>
-              <Label className="text-xs font-bold uppercase tracking-wider">Discount Amount (₹)</Label>
-              <div className="relative mt-1">
-                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-slate-400 pointer-events-none">Rs.</span>
-                <Input
-                  type="text" inputMode="decimal" placeholder="0"
-                  className="h-9 text-sm pl-9"
-                  value={concessionForm.concession_amount}
-                  onChange={e => {
-                    const x = e.target.value.replace(/[^0-9.]/g, '');
-                    const i = x.indexOf('.');
-                    setConcessionForm(f => ({ ...f, concession_amount: i < 0 ? x : x.slice(0, i + 1) + x.slice(i + 1).replace(/\./g, '') }));
-                  }}
-                  data-testid="concession-amount"
-                />
-              </div>
-              {(() => {
-                // Same basis as the server: unpaid fees before any earlier admin discount (a new discount replaces it);
-                // a sibling discount stays.
-                const mine = studentLedger?.student?.student_id === concessionForm.student_id;
-                const ents = mine ? ['one_time', 'yearly', 'monthly'].flatMap(k => studentLedger?.ledger?.[k] || [])
-                  .filter(e => e.status === 'pending' || e.status === 'overdue') : [];
-                if (!ents.length) return <p className="text-[11px] text-slate-400 mt-1">A fixed amount taken off the student's unpaid fees, earliest dues first.</p>;
-                const sib = (e) => (/sibling/i.test(e.concession_reason || '') && e.concession_amount > 0 ? Number(e.concession_amount) : 0);
-                const base = ents.reduce((t, e) => t + Number(e.gross_amount || 0) - sib(e), 0);
-                const earlier = ents.reduce((t, e) => t + Number(e.concession_amount || 0) - sib(e), 0);
-                const amt = parseFloat(concessionForm.concession_amount) || 0;
-                const inr = (n) => Number(n).toLocaleString('en-IN');
-                return (
-                  <div className={`text-[11px] mt-1 ${amt > base ? 'text-red-600' : 'text-slate-500'}`} data-testid="concession-preview">
-                    {amt > base
-                      ? <p>More than the unpaid fees (Rs.{inr(base)}).</p>
-                      : <p>Unpaid fees Rs.{inr(base)} − Rs.{inr(amt)} = Rs.{inr(base - amt)} payable</p>}
-                    {earlier > 0 && <p className="text-amber-700">This replaces the earlier discount of Rs.{inr(earlier)}.</p>}
-                  </div>
-                );
-              })()}
+              <Label className="text-xs font-bold uppercase tracking-wider">Discount (₹) on each fee</Label>
+              {!concessionForm.student_id ? (
+                <p className="text-[11px] text-slate-400 mt-1">Choose a student to see their fees.</p>
+              ) : discountHeads.length === 0 ? (
+                <p className="text-[11px] text-slate-400 mt-1">{discountLedger ? 'This student has no unpaid fees to discount.' : 'Loading fees…'}</p>
+              ) : (
+                <div className="mt-1 border border-slate-200 rounded-lg divide-y divide-slate-100" data-testid="concession-heads">
+                  {discountHeads.map(h => {
+                    const raw = concessionForm.heads?.[h.comp] ?? '';
+                    const amt = parseFloat(raw) || 0;
+                    const inr = (n) => Number(n).toLocaleString('en-IN');
+                    return (
+                      <div key={h.comp} className="px-3 py-2">
+                        <div className="flex items-center gap-3">
+                          <div className="flex-1 min-w-0">
+                            <div className="text-sm font-medium truncate">{h.label}</div>
+                            <div className="text-[11px] text-slate-500">
+                              {h.monthly ? `Rs.${inr(h.top)} a month · off each of ${h.count} unpaid month${h.count === 1 ? '' : 's'}` : `Rs.${inr(h.top)}`}
+                            </div>
+                          </div>
+                          <div className="relative w-28">
+                            <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] text-slate-400 pointer-events-none">Rs.</span>
+                            <Input
+                              type="text" inputMode="decimal" placeholder="0"
+                              className="h-8 text-sm pl-8 text-right"
+                              value={raw}
+                              onChange={e => {
+                                const x = e.target.value.replace(/[^0-9.]/g, '');
+                                const i = x.indexOf('.');
+                                const v = i < 0 ? x : x.slice(0, i + 1) + x.slice(i + 1).replace(/\./g, '');
+                                setConcessionForm(f => ({ ...f, heads: { ...(f.heads || {}), [h.comp]: v } }));
+                              }}
+                              data-testid={`concession-head-${h.comp}`}
+                            />
+                          </div>
+                        </div>
+                        {amt > h.top && <p className="text-[11px] text-red-600 mt-1">More than the fee (Rs.{inr(h.top)}).</p>}
+                        {amt > 0 && amt <= h.top && h.monthly && <p className="text-[11px] text-slate-500 mt-1">Rs.{inr(h.top)} − Rs.{inr(amt)} = Rs.{inr(h.top - amt)} a month</p>}
+                        {h.current > 0 && (
+                          <div className="mt-1 flex items-center justify-between text-[11px] text-amber-700">
+                            <span>Discount on this fee now: Rs.{inr(h.current)}{h.monthly ? ' a month' : ''}. A new amount replaces it.</span>
+                            {confirmRemoveHead === h.comp ? (
+                              <span className="flex gap-2">
+                                <button type="button" className="font-semibold text-red-700 underline" onClick={() => removeHeadDiscount(h.comp)} data-testid={`concession-remove-confirm-${h.comp}`}>Yes, remove</button>
+                                <button type="button" className="text-slate-500 underline" onClick={() => setConfirmRemoveHead(null)}>Keep</button>
+                              </span>
+                            ) : (
+                              <button type="button" className="font-semibold text-red-700 underline" onClick={() => setConfirmRemoveHead(h.comp)} data-testid={`concession-remove-${h.comp}`}>Remove discount</button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
             <div>
               <Label className="text-xs font-bold uppercase tracking-wider">Reason</Label>
@@ -3046,31 +3112,33 @@ const LedgerView = ({
 
       {/* Reverse a payment (admin only) */}
       <Dialog open={!!revDialog} onOpenChange={(open) => { if (!open && !reversing) setRevDialog(null); }}>
-        <DialogContent className="max-w-md" data-testid="reverse-dialog">
+        <DialogContent className="max-w-md max-h-[90vh] flex flex-col gap-3 overflow-hidden" data-testid="reverse-dialog">
           <DialogHeader>
             <DialogTitle>Reverse this payment?</DialogTitle>
             <DialogDescription>Receipt {revDialog?.receipt}</DialogDescription>
           </DialogHeader>
           {revDialog && (
-            <div className="space-y-3 text-sm">
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
-                <p className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-1">This payment covered</p>
-                {revDialog.fees.map((f, i) => (
-                  <div key={i} className="flex justify-between"><span>{f.description}</span><span className="font-medium">{fmt(f.amount)}</span></div>
-                ))}
-                <div className="flex justify-between border-t mt-2 pt-1 font-bold"><span>Total</span><span>{fmt(revDialog.total)}</span></div>
+            <div className="space-y-3 text-sm min-h-0 flex-1 overflow-y-auto pr-1">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 overflow-hidden">
+                <p className="px-3 pt-3 pb-1 text-xs font-bold uppercase tracking-wider text-slate-500">This payment covered ({revDialog.fees.length} fee{revDialog.fees.length === 1 ? '' : 's'})</p>
+                <div className="px-3 pb-2 space-y-0.5">
+                  {revDialog.fees.map((f, i) => (
+                    <div key={i} className="flex justify-between gap-3"><span className="min-w-0">{f.description}</span><span className="font-medium whitespace-nowrap">{fmt(f.amount)}</span></div>
+                  ))}
+                </div>
+                <div className="flex justify-between px-3 py-2 border-t border-slate-200 bg-white font-bold"><span>Total</span><span>{fmt(revDialog.total)}</span></div>
               </div>
-              <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2 text-xs">
-                These fees will go back to <b>unpaid</b>. The system does <b>not refund any money</b> — if the student should get money back, give it to them yourself (for example in cash).
-              </p>
               <div>
                 <Label className="text-xs font-bold uppercase tracking-wider">Reason <span className="text-red-500">*</span></Label>
                 <Input className="mt-1 h-9 text-sm" value={revReason} onChange={e => setRevReason(e.target.value)}
                   placeholder="e.g. Collected from the wrong student" data-testid="reverse-reason" />
               </div>
+              <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2 text-xs">
+                These fees will go back to <b>unpaid</b>. The system does <b>not refund any money</b> — if the student should get money back, give it to them yourself (for example in cash).
+              </p>
             </div>
           )}
-          <DialogFooter>
+          <DialogFooter className="gap-2 sm:gap-2 pt-1 shrink-0">
             <Button variant="outline" onClick={() => setRevDialog(null)} disabled={reversing}>Cancel</Button>
             <Button className="bg-red-600 hover:bg-red-700 text-white" onClick={submitReversal} disabled={reversing} data-testid="reverse-confirm">
               {reversing ? <Loader2 className="h-3 w-3 mr-2 animate-spin" /> : <Undo2 className="h-3 w-3 mr-2" />}Reverse payment

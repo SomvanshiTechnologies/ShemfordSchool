@@ -27,7 +27,7 @@ from models import (
     REQUIRED_DOCUMENTS, CLASSES_WITH_STREAMS
 )
 from auth_utils import hash_password, student_default_password, require_roles, generate_admission_number, create_audit_log, request_session, can_give_discount
-from routes.fees import admission_month_options, clean_selected_months, admission_month_of, apply_concession_to_student, _require_active_category, get_fee_config, create_admission_ledger, build_admission_fee_breakdown, current_academic_year, active_session, ensure_session_writable
+from routes.fees import admission_month_options, clean_selected_months, admission_month_of, apply_head_discounts, _parse_head_discounts, _require_active_category, get_fee_config, create_admission_ledger, build_admission_fee_breakdown, current_academic_year, active_session, ensure_session_writable
 from routes.students import get_next_roll_number
 
 router = APIRouter()
@@ -486,10 +486,14 @@ async def complete_onboarding(onboarding_id: str, request: Request):
     # Discount form, and checked BEFORE anything is created so a bad value never leaves a half-admitted student.
     discount = body.get("discount") or None
     discount_category = None
-    if discount and float(discount.get("amount") or 0) > 0:
+    # "items": [{"fee_component", "amount"}] gives a discount per fee head; a plain "amount" means the monthly fee.
+    discount_heads = {}
+    if discount:
+        discount_heads = _parse_head_discounts(discount.get("items"), discount.get("amount")) if (discount.get("items") or float(discount.get("amount") or 0) > 0) else {}
+    if discount and discount_heads:
         if not can_give_discount(user):
             raise HTTPException(status_code=403, detail="Giving discounts is switched off for your account. Ask an admin to enable it.")
-        discount["amount"] = round(float(discount["amount"]), 2)
+        discount["amount"] = round(sum(discount_heads.values()), 2)
         discount_category = await _require_active_category(discount.get("category_id"))
     else:
         discount = None
@@ -598,8 +602,8 @@ async def complete_onboarding(onboarding_id: str, request: Request):
         )
     discount_entries = 0
     if discount:
-        discount_entries = await apply_concession_to_student(
-            student_obj.student_id, discount["amount"],
+        discount_entries = await apply_head_discounts(
+            student_obj.student_id, discount_heads,
             (discount.get("reason") or "").strip() or "Admission discount", discount_category, user, strict=False)
 
     # Create / link parent user account
