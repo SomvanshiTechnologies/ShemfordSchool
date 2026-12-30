@@ -453,7 +453,7 @@ export const AdminPayrollView = ({ canManage = true }) => {
             </div>
             <div className="space-y-1.5">
               <Label>Payment Date</Label>
-              <Input type="date" lang="en-IN" min={sessionBounds.start || undefined} max={sessionToday || undefined} value={payDate} onChange={e => setPayDate(clampISODate(e.target.value, { min: sessionBounds.start, max: sessionToday }))} className="rounded-xl" />
+              <Input type="date" lang="en-IN" max={sessionToday || undefined} value={payDate} onChange={e => setPayDate(clampISODate(e.target.value, { max: sessionToday }))} className="rounded-xl" />
             </div>
             <div className="space-y-1.5">
               <Label>Payment Reference / UTR (optional)</Label>

@@ -343,3 +343,44 @@ async def test_accountant_and_admin_can_change_an_admission_number_but_it_must_b
     with pytest.raises(HTTPException) as e:
         await students.update_student("stu_1", FakeRequest({"admission_number": "260150"}))
     assert e.value.status_code == 409
+
+
+# ───────────────────────────── reversing a payment: admin only ─────────────────────────────
+
+def test_only_an_admin_can_reverse_a_payment():
+    assert role_args(fees.reverse_payment) == {"ADMIN"}
+
+
+@pytest.mark.anyio
+async def test_accountant_is_refused_when_reversing_a_payment(monkeypatch):
+    as_role(monkeypatch, fees, UserRole.ACCOUNTANT)
+    with pytest.raises(HTTPException) as e:
+        await fees.reverse_payment("pay_1", FakeRequest({"reason": "wrong student"}))
+    assert e.value.status_code == 403
+
+
+@pytest.mark.anyio
+async def test_a_reason_is_required_to_reverse(monkeypatch):
+    as_role(monkeypatch, fees, UserRole.ADMIN)
+    with pytest.raises(HTTPException) as e:
+        await fees.reverse_payment("pay_1", FakeRequest({"reason": " "}))
+    assert e.value.status_code == 400
+
+
+def test_payment_shares_come_from_the_recorded_allocations():
+    pay = {"payment_id": "p1", "amount": 1500.0}
+    entries = [{"ledger_id": "a", "payment_allocations": [{"payment_id": "p1", "amount": 1000.0}, {"payment_id": "p0", "amount": 200.0}]},
+               {"ledger_id": "b", "payment_allocations": [{"payment_id": "p1", "amount": 500.0}]}]
+    assert fees._payment_shares(pay, entries) == {"a": 1000.0, "b": 500.0}
+
+
+def test_payment_shares_for_an_old_single_fee_payment_without_allocations():
+    assert fees._payment_shares({"payment_id": "p1", "amount": 450.0}, [{"ledger_id": "a"}]) == {"a": 450.0}
+
+
+def test_payment_shares_refuse_when_the_split_cannot_be_known():
+    pay = {"payment_id": "p1", "amount": 900.0}
+    entries = [{"ledger_id": "a", "net_amount": 500.0, "status": "paid"}, {"ledger_id": "b", "net_amount": 600.0, "status": "pending"}]
+    with pytest.raises(HTTPException) as e:
+        fees._payment_shares(pay, entries)
+    assert e.value.status_code == 409

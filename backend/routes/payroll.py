@@ -99,6 +99,7 @@ class UpdatePayrollRequest(BaseModel):
 
 class MarkPaidRequest(BaseModel):
     payment_reference: Optional[str] = None
+    payment_date: Optional[str] = None      # YYYY-MM-DD; may be a past date (back-dated), never a future one
 
 
 # ── Salary calculation engine ─────────────────────────────────────────────────
@@ -569,9 +570,18 @@ async def mark_payroll_paid(payroll_id: str, body: MarkPaidRequest, request: Req
         raise HTTPException(status_code=400, detail="Payroll must be approved before marking as paid.")
 
     now = datetime.now(timezone.utc).isoformat()
+    paid_at = now
+    if body.payment_date:
+        try:
+            d = datetime.strptime(body.payment_date[:10], "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Enter a valid payment date.")
+        if d > datetime.now().date():
+            raise HTTPException(status_code=400, detail="The payment date cannot be in the future.")
+        paid_at = f"{d.isoformat()}T12:00:00+00:00"       # reports read the date part of paid_at
     await db.payroll.update_one(
         {"payroll_id": payroll_id},
-        {"$set": {"status": PayrollStatus.PAID, "paid_at": now,
+        {"$set": {"status": PayrollStatus.PAID, "paid_at": paid_at, "marked_paid_at": now,
                   "payment_reference": body.payment_reference, "updated_at": now}},
     )
     await create_audit_log("payroll", payroll_id, "mark-paid",

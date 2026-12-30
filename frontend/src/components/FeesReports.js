@@ -1294,7 +1294,7 @@ const ExtraReport = ({ kind, classes, sections }) => {
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <Label className="text-xs font-semibold">Date</Label>
-                <Input type="date" className="mt-1 h-9 text-sm" max={today} min={user?.role === 'admin' ? undefined : today} value={entryDlg.date} disabled={user?.role !== 'admin'}
+                <Input type="date" className="mt-1 h-9 text-sm" max={today} value={entryDlg.date}
                   onChange={(e) => setEntryDlg({ ...entryDlg, date: e.target.value })} data-testid="entry-date" />
               </div>
               <div>

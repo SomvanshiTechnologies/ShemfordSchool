@@ -27,7 +27,7 @@ from models import (
     REQUIRED_DOCUMENTS, CLASSES_WITH_STREAMS
 )
 from auth_utils import hash_password, student_default_password, require_roles, generate_admission_number, create_audit_log, request_session, can_give_discount
-from routes.fees import apply_concession_to_student, _require_active_category, get_fee_config, create_admission_ledger, build_admission_fee_breakdown, current_academic_year, active_session, ensure_session_writable
+from routes.fees import admission_month_options, clean_selected_months, admission_month_of, apply_concession_to_student, _require_active_category, get_fee_config, create_admission_ledger, build_admission_fee_breakdown, current_academic_year, active_session, ensure_session_writable
 from routes.students import get_next_roll_number
 
 router = APIRouter()
@@ -284,6 +284,49 @@ async def _bump_admission_counter(session: str, number: str):
                                      [{"$set": {"seq": {"$max": [{"$ifNull": ["$seq", 0]}, int(mm.group(1)), 100]}}}], upsert=True)
 
 
+def _valid_admission_date(value) -> str:
+    """The admission date: today unless a PAST date was chosen (a back-dated admission). Never a future date."""
+    v = str(value or "").strip()[:10]
+    if not v:
+        return datetime.now().strftime("%Y-%m-%d")
+    try:
+        d = datetime.strptime(v, "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Enter a valid admission date.")
+    if d > datetime.now().date():
+        raise HTTPException(status_code=400, detail="The admission date cannot be in the future.")
+    return v
+
+
+@router.get("/onboarding/{onboarding_id}/fee-preview")
+async def admission_fee_preview(onboarding_id: str, request: Request, months: Optional[str] = None, admission_date: Optional[str] = None):
+    """The admission fee breakdown for the monthly fees the admin has ticked (comma-separated YYYY-MM; none = the first
+    month), plus the months that can be ticked. Used by the fee step of the admission form."""
+    await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
+    app = await db.onboarding.find_one({"onboarding_id": onboarding_id}, {"_id": 0})
+    if not app or not app.get("class_name"):
+        raise HTTPException(status_code=404, detail="Select the class first.")
+    academic_year = app.get("academic_year") or request_session(request) or await active_session()
+    cfg = await get_fee_config(app["class_name"], academic_year, app.get("stream"))
+    if not cfg:
+        raise HTTPException(status_code=400, detail="No fee configuration found for this class.")
+    today = _valid_admission_date(admission_date)
+    options = admission_month_options(academic_year, today)
+    chosen = clean_selected_months(academic_year, months, today) if months is not None else None
+    breakdown = build_admission_fee_breakdown(cfg, app.get("is_sibling", False), chosen)
+    admission_time_fee = round(sum(i["net_amount"] for i in breakdown), 2)
+    total_annual = (sum(i["net_amount"] for i in breakdown if i["fee_type"] in ["one_time", "yearly"])
+                    + (cfg.get("monthly_tuition", 0) + cfg.get("e_learning_fee", 0)) * 12)
+    # what ONE month costs, so the form can show every month's amount whether it is ticked or not
+    tuition, e_learning = float(cfg.get("monthly_tuition", 0) or 0), float(cfg.get("e_learning_fee", 0) or 0)
+    sib = float(cfg.get("sibling_tuition_discount_amount", 0) or 0) if app.get("is_sibling") else 0.0
+    sib = min(sib, tuition)
+    per_month = {"tuition": tuition, "e_learning": e_learning, "tuition_discount": sib, "net": round(tuition - sib + e_learning, 2)}
+    return {"fee_breakdown": breakdown, "admission_time_fee": admission_time_fee, "total_annual_fee": round(total_annual, 2),
+            "month_options": options["months"], "selected_months": chosen if chosen is not None else options["default"],
+            "per_month": per_month}
+
+
 @router.get("/onboarding/next-admission-number")
 async def next_admission_number(request: Request):
     """The number the next admission in the selected session would get (shown on the admission form; not reserved)."""
@@ -531,6 +574,7 @@ async def complete_onboarding(onboarding_id: str, request: Request):
         mother_phone=app.get("mother_phone"),
         mother_email=(app.get("mother_email") or None),
         admission_number=admission_number,
+        admission_date=_valid_admission_date(body.get("admission_date")),
         academic_year=academic_year,
         roll_number=roll_number,
         is_sibling=app.get("is_sibling", False),
@@ -548,8 +592,9 @@ async def complete_onboarding(onboarding_id: str, request: Request):
     ledger_count = 0
     if cfg:
         admission_month = student_obj.admission_date[:7]
+        picked = clean_selected_months(academic_year, body.get("fees_months"), student_obj.admission_date)
         ledger_count = await create_admission_ledger(
-            student_dict, cfg, academic_year, admission_month
+            student_dict, cfg, academic_year, admission_month, from_month=(min(picked) if picked else None)
         )
     discount_entries = 0
     if discount:

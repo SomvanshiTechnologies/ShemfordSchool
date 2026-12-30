@@ -411,7 +411,45 @@ async def refresh_overdue_for_student(student_id: str):
         await db.students.update_one({"student_id": student_id}, {"$set": {"fee_status": "paid", "app_locked": False}})
 
 
-def build_admission_fee_breakdown(cfg: dict, is_sibling: bool) -> List[dict]:
+_MONTH_SHORT = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+
+def month_label(year_month: str) -> str:
+    yr, mn = year_month.split("-")
+    return f"{_MONTH_SHORT[int(mn)]} {yr}"
+
+
+def admission_month_of(academic_year: str, admission_date: str = "") -> str:
+    """The month billing starts for an admission: the admission month if it falls in the session, otherwise (an admission
+    into a FUTURE session) the session's first month."""
+    months = get_academic_year_months(academic_year)
+    m = (admission_date or datetime.now().strftime("%Y-%m"))[:7]
+    return m if m in months else months[0]
+
+
+def admission_month_options(academic_year: str, admission_date: str = "") -> dict:
+    """Every month of the session an admin can tick to collect with the admission, and which ones start ticked."""
+    months = get_academic_year_months(academic_year)
+    start = admission_month_of(academic_year, admission_date)
+    return {"months": [{"value": m, "label": month_label(m), "before_admission": m < start} for m in months],
+            "default": [start]}
+
+
+def clean_selected_months(academic_year: str, months, admission_date: str = "") -> List[str]:
+    """The months an admin ticked, validated against the session; the admission month when nothing is given."""
+    valid = get_academic_year_months(academic_year)
+    if months is None:                                   # nothing said: the first month
+        return [admission_month_of(academic_year, admission_date)]
+    if isinstance(months, str):                          # "none" / "" = the admin ticked no monthly fee at all
+        months = [m for m in months.split(",") if m.strip() and m.strip().lower() != "none"]
+    picked = sorted({str(m).strip() for m in months})
+    bad = [m for m in picked if m not in valid]
+    if bad:
+        raise HTTPException(status_code=400, detail=f"Not a month of the {academic_year} session: {', '.join(bad)}")
+    return picked
+
+
+def build_admission_fee_breakdown(cfg: dict, is_sibling: bool, months: Optional[List[str]] = None) -> List[dict]:
     """
     Build the full fee breakdown for admission time:
     one-time fees + yearly fees + 1st month tuition.
@@ -459,31 +497,26 @@ def build_admission_fee_breakdown(cfg: dict, is_sibling: bool) -> List[dict]:
                 "net_amount": amount,
                 "sibling_discount_amount": 0,
             })
-    # 1st month tuition
+    # Monthly fees collected with the admission. By default just the first month ("1st Month"); when the admin has picked
+    # months, one Tuition and one E-Learning row for each picked month.
     tuition = cfg.get("monthly_tuition", 0)
-    if tuition > 0:
-        disc = min(sibling_tuit_disc, tuition) if sibling_tuit_disc else 0  # Don't discount more than tuition
-        items.append({
-            "fee_component": "tuition",
-            "fee_type": "monthly",
-            "label": "Tuition (1st Month)",
-            "gross_amount": tuition,
-            "discount_amount": disc,
-            "net_amount": tuition - disc,
-            "sibling_discount_amount": disc,
-        })
-    # 1st month E-Learning (monthly, no sibling discount)
     e_learning = cfg.get("e_learning_fee", 0)
-    if e_learning > 0:
-        items.append({
-            "fee_component": "e_learning",
-            "fee_type": "monthly",
-            "label": "E-Learning (1st Month)",
-            "gross_amount": e_learning,
-            "discount_amount": 0,
-            "net_amount": e_learning,
-            "sibling_discount_amount": 0,
-        })
+    disc = min(sibling_tuit_disc, tuition) if (tuition > 0 and sibling_tuit_disc) else 0   # never more than the tuition
+    if months is not None:
+        for m in months:
+            if tuition > 0:
+                items.append({"fee_component": "tuition", "fee_type": "monthly", "month": m, "label": f"Tuition — {month_label(m)}",
+                              "gross_amount": tuition, "discount_amount": disc, "net_amount": tuition - disc, "sibling_discount_amount": disc})
+            if e_learning > 0:
+                items.append({"fee_component": "e_learning", "fee_type": "monthly", "month": m, "label": f"E-Learning — {month_label(m)}",
+                              "gross_amount": e_learning, "discount_amount": 0, "net_amount": e_learning, "sibling_discount_amount": 0})
+    else:
+        if tuition > 0:
+            items.append({"fee_component": "tuition", "fee_type": "monthly", "label": "Tuition (1st Month)",
+                          "gross_amount": tuition, "discount_amount": disc, "net_amount": tuition - disc, "sibling_discount_amount": disc})
+        if e_learning > 0:
+            items.append({"fee_component": "e_learning", "fee_type": "monthly", "label": "E-Learning (1st Month)",
+                          "gross_amount": e_learning, "discount_amount": 0, "net_amount": e_learning, "sibling_discount_amount": 0})
     return items
 
 
@@ -495,7 +528,7 @@ def _due_date(year_month: str, due_day: int) -> str:
     return f"{yr}-{mn}-{str(due_day).zfill(2)}"
 
 
-async def create_admission_ledger(student: dict, cfg: dict, academic_year: str, admission_month: str):
+async def create_admission_ledger(student: dict, cfg: dict, academic_year: str, admission_month: str, from_month: Optional[str] = None):
     """
     Create all ledger entries for a newly admitted student:
     - One-time fees
@@ -514,7 +547,9 @@ async def create_admission_ledger(student: dict, cfg: dict, academic_year: str, 
     sibling_tuit_disc = cfg.get("sibling_tuition_discount_amount", 0) if is_sibling else 0
 
     all_months = get_academic_year_months(academic_year)
-    remaining_months = get_remaining_months(academic_year, f"{admission_month}-01")
+    # Billing normally starts at the admission month; `from_month` (an earlier month of the session) starts it sooner.
+    bill_from = from_month if from_month and from_month < admission_month and from_month in all_months else admission_month
+    remaining_months = get_remaining_months(academic_year, f"{bill_from}-01")
 
     ledger_entries = []
 
@@ -1198,30 +1233,21 @@ async def record_admission_payment(request: Request):
 
     pending_entries = await db.student_ledger.find({
         "student_id": student_id,
-        "status": "pending",
+        "status": {"$in": ["pending", "overdue"]},
         "fee_type": {"$in": ["one_time", "yearly"]}
     }, {"_id": 0}).to_list(100)
 
-    # Also first-month tuition
-    first_tuition = await db.student_ledger.find_one({
+    # Plus the monthly fees (tuition + e-learning) of the months the admin selected for this admission. With no selection
+    # it is the first month - the admission month, or the session's first month when admitting into a FUTURE session
+    # (looking only for the admission month found nothing there, so the monthly fees were left unpaid).
+    months_sel = clean_selected_months(academic_year, body.get("months"), student.get("admission_date", ""))
+    monthly = await db.student_ledger.find({
         "student_id": student_id,
-        "fee_component": "tuition",
-        "month": admission_month,
-        "status": "pending"
-    }, {"_id": 0})
-    if first_tuition:
-        pending_entries.append(first_tuition)
-
-    # ... and the first month's E-Learning fee, which the admission fee breakdown (and the "Total due at
-    # admission" shown to the user) already includes. Without this it was left unpaid and went overdue.
-    first_elearning = await db.student_ledger.find_one({
-        "student_id": student_id,
-        "fee_component": "e_learning",
-        "month": admission_month,
-        "status": "pending"
-    }, {"_id": 0})
-    if first_elearning:
-        pending_entries.append(first_elearning)
+        "fee_component": {"$in": ["tuition", "e_learning"]},
+        "month": {"$in": months_sel},
+        "status": {"$in": ["pending", "overdue"]},      # an earlier month is already past its due date
+    }, {"_id": 0}).to_list(200)
+    pending_entries.extend(monthly)
 
     if not pending_entries:
         raise HTTPException(status_code=400, detail="No pending admission fees found")
@@ -1261,6 +1287,16 @@ async def record_admission_payment(request: Request):
         left = round(left - take, 2)
 
     today = datetime.now().strftime("%Y-%m-%d")
+    # The date the money was taken: today unless a past date was chosen (back-dated). Never a future date.
+    pay_date = today
+    custom_date = str(body.get("payment_date") or "").strip()[:10]
+    if custom_date:
+        try:
+            if datetime.strptime(custom_date, "%Y-%m-%d").date() > datetime.now().date():
+                raise HTTPException(status_code=400, detail="The payment date cannot be in the future.")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Enter a valid payment date.")
+        pay_date = custom_date
     receipt_number = await get_next_receipt_number()
 
     # Spread the collected amount across entries, oldest first.
@@ -1281,12 +1317,12 @@ async def record_admission_payment(request: Request):
         covered_entries.append(entry)
         if new_remaining < 0.005:
             set_doc = {"status": "paid", "amount_paid": new_paid, "remaining_balance": 0,
-                       "paid_date": today, "receipt_number": receipt_number}
+                       "paid_date": pay_date, "receipt_number": receipt_number}
         else:
             past_due = bool(entry.get("due_date") and entry["due_date"] < today)
             set_doc = {"status": "overdue" if past_due else "pending",
                        "amount_paid": new_paid, "remaining_balance": new_remaining,
-                       "paid_date": today, "receipt_number": receipt_number}
+                       "paid_date": pay_date, "receipt_number": receipt_number}
         pending_updates.append((entry["ledger_id"], set_doc, round(pay_here, 2)))
         remaining_to_apply = round(remaining_to_apply - pay_here, 2)
 
@@ -1302,6 +1338,7 @@ async def record_admission_payment(request: Request):
     )
     pay_dict = payment.model_dump()
     pay_dict["receipt_number"] = receipt_number
+    pay_dict["payment_date"] = pay_date
     pay_dict["created_at"] = pay_dict["created_at"].isoformat()
 
     # Split-payment breakdown — sums must equal the amount actually collected.
@@ -1746,6 +1783,119 @@ async def pay_fee(request: Request):
         "entries_paid": len(covered_entries),
         "is_partial": is_partial,
         "message": msg,
+    }
+
+
+# ─── Reverse a payment (admin only; no money is refunded by the system) ───────────────────────────────
+
+def _payment_shares(payment: dict, entries: list) -> dict:
+    """How much of `payment` went to each ledger entry, from the entries' `payment_allocations`. Older payments that
+    pre-date the allocation record are only reversed when the split is unambiguous."""
+    pid = payment["payment_id"]
+    shares = {}
+    for e in entries:
+        for a in e.get("payment_allocations") or []:
+            if a.get("payment_id") == pid:
+                shares[e["ledger_id"]] = round(shares.get(e["ledger_id"], 0) + float(a.get("amount") or 0), 2)
+    total = round(float(payment.get("amount") or 0), 2)
+    if shares and abs(sum(shares.values()) - total) < 0.02:
+        return shares
+    if not shares and len(entries) == 1:
+        return {entries[0]["ledger_id"]: total}
+    if not shares and abs(sum(float(e.get("net_amount") or 0) for e in entries) - total) < 0.02 and all(e.get("status") == "paid" for e in entries):
+        return {e["ledger_id"]: round(float(e.get("net_amount") or 0), 2) for e in entries}
+    raise HTTPException(status_code=409, detail="This payment's split across fees was not recorded, so it cannot be reversed automatically. "
+                                                 "Please contact support.")
+
+
+@router.post("/fees/payments/{payment_id}/reverse")
+async def reverse_payment(payment_id: str, request: Request):
+    """Undo a payment: its fees go back to unpaid, the receipt is marked reversed and the books get a matching negative
+    entry. ADMIN ONLY. The system refunds nothing - if money has to go back to the student, the school hands it over
+    itself (for example in cash)."""
+    user = await require_roles(UserRole.ADMIN)(request)
+    body = await request.json()
+    reason = str(body.get("reason") or "").strip()
+    if len(reason) < 3:
+        raise HTTPException(status_code=400, detail="Please give a reason for reversing this payment.")
+
+    payment = await db.fee_payments.find_one({"payment_id": payment_id}, {"_id": 0})
+    if not payment:
+        raise HTTPException(status_code=404, detail="Payment not found")
+    if payment.get("reversed"):
+        raise HTTPException(status_code=409, detail="This payment has already been reversed.")
+    if payment.get("reversal_of") or float(payment.get("amount") or 0) <= 0:
+        raise HTTPException(status_code=400, detail="This record is a reversal; it cannot be reversed again.")
+
+    entries = await db.student_ledger.find({"ledger_id": {"$in": payment.get("installment_ids") or []}}, {"_id": 0}).to_list(500)
+    if not entries:
+        raise HTTPException(status_code=409, detail="The fees this payment covered no longer exist, so it cannot be reversed.")
+    shares = _payment_shares(payment, entries)
+
+    today_iso = datetime.now().strftime("%Y-%m-%d")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    ledger_ops = []
+    for e in entries:
+        take = shares.get(e["ledger_id"], 0)
+        if take <= 0:
+            continue
+        new_paid = max(0.0, round(float(e.get("amount_paid") or 0) - take, 2))
+        remaining = round(float(e.get("net_amount") or 0) - new_paid, 2)
+        past_due = bool(e.get("due_date")) and e["due_date"] < today_iso
+        left_allocs = [a for a in (e.get("payment_allocations") or []) if a.get("payment_id") != payment_id]
+        last = left_allocs[-1]["payment_id"] if left_allocs else None
+        prev = await db.fee_payments.find_one({"payment_id": last}, {"_id": 0, "receipt_number": 1, "payment_date": 1}) if last else None
+        ledger_ops.append(UpdateOne(
+            {"ledger_id": e["ledger_id"]},
+            {"$set": {"status": "overdue" if past_due else "pending", "amount_paid": new_paid,
+                      "remaining_balance": remaining if new_paid > 0.005 else float(e.get("net_amount") or 0),
+                      "paid_date": (prev or {}).get("payment_date"), "payment_id": last,
+                      "receipt_number": (prev or {}).get("receipt_number")},
+             "$pull": {"payment_allocations": {"payment_id": payment_id}}}))
+
+    reversal = {
+        "payment_id": f"rev_{uuid.uuid4().hex[:12]}",
+        "student_id": payment["student_id"],
+        "installment_ids": payment.get("installment_ids") or [],
+        "amount": -round(float(payment["amount"]), 2),
+        "payment_date": today_iso,
+        "payment_method": payment.get("payment_method", "cash"),
+        "transaction_id": None,
+        "receipt_number": f"REV-{payment.get('receipt_number') or payment_id}",
+        "collected_by": user["user_id"],
+        "remarks": f"Reversal of {payment.get('receipt_number') or payment_id}: {reason}",
+        "academic_year": payment.get("academic_year", ""),
+        "reversal_of": payment_id,
+        "created_at": now_iso,
+    }
+    if payment.get("split_payments"):
+        reversal["split_payments"] = {k: -float(v) for k, v in payment["split_payments"].items()}
+    mark = {"$set": {"reversed": True, "reversed_at": now_iso, "reversed_by": user["user_id"], "reversal_reason": reason,
+                     "reversal_payment_id": reversal["payment_id"]}}
+
+    try:
+        async with await mongo_client.start_session() as session:
+            async with session.start_transaction():
+                await db.fee_payments.insert_one(dict(reversal), session=session)
+                await db.fee_payments.update_one({"payment_id": payment_id}, mark, session=session)
+                if ledger_ops:
+                    await db.student_ledger.bulk_write(ledger_ops, session=session)
+    except Exception:
+        # Replica set not available (standalone dev instance) - fall back to non-atomic
+        await db.fee_payments.insert_one(dict(reversal))
+        await db.fee_payments.update_one({"payment_id": payment_id}, mark)
+        if ledger_ops:
+            await db.student_ledger.bulk_write(ledger_ops)
+
+    await refresh_overdue_for_student(payment["student_id"])
+    await create_audit_log("fee_payment", payment_id, "reverse", {
+        "student_id": payment["student_id"], "amount": payment["amount"], "receipt": payment.get("receipt_number"),
+        "method": payment.get("payment_method"), "reason": reason, "fees_restored": len(ledger_ops),
+    }, user)
+    return {
+        "message": f"Payment {payment.get('receipt_number')} of Rs.{float(payment['amount']):,.2f} reversed. "
+                   f"{len(ledger_ops)} fee(s) are unpaid again. No money is refunded by the system.",
+        "fees_restored": len(ledger_ops), "amount": payment["amount"], "reversal_payment_id": reversal["payment_id"],
     }
 
 
@@ -2373,14 +2523,12 @@ def _split_parts(split) -> list:
     return parts
 
 
-def _draw_receipt_copy(c, x, y, w, h, d, copy_label, stretch=0.0):
+def _draw_receipt_copy(c, x, y, w, h, d, copy_label):
     """Draw one receipt copy inside the box whose bottom-left corner is (x, y).
 
     Font sizes and vertical rhythm are taken from the school's reference
     receipt (measured off the supplied PDF), so a printed copy matches it:
     9pt payment line, 10pt school block, 7.5pt details, 6pt fee table.
-    `stretch` is spare box height that is shared out as extra gaps between the blocks, so a short
-    receipt fills the whole copy instead of leaving blank space at the bottom.
     `copy_label` is "Office Copy" or "Student Copy"; the caller does every
     database lookup, so both copies always render identical content.
     """
@@ -2397,7 +2545,6 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label, stretch=0.0):
     c.rect(x, y, w, h)
 
     top = y + h - 12
-    g1, g2, g3, g4, g5, g6 = (stretch * f for f in (0, 0, .10, .30, .30, .30))
     c.setFillColor(colors.black)
 
     # ── Payment id + print date (reference: 9pt, baseline at the block top) ───
@@ -2416,7 +2563,7 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label, stretch=0.0):
     c.setFillColor(colors.black)
 
     # ── "Fee Receipt" / copy label band ───────────────────────────────────────
-    band_y = top - 88.0 - g1
+    band_y = top - 88.0
     c.setFillColor(colors.HexColor("#f1f1f1"))
     c.setStrokeColor(line_col)
     c.setLineWidth(0.5)
@@ -2433,7 +2580,7 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label, stretch=0.0):
         (f"Father Name: {d['father_name']}",   f"Session: {d['session']}"),
         (f"Class: {d['class_name']}",          f"Admission No: {d['admission_no']}"),
     )):
-        ly = top - 105.0 - g1 - g2 - i * 11.0
+        ly = top - 105.0 - i * 11.0
         c.drawString(ix, ly, left)
         c.drawRightString(rx, ly, right)
 
@@ -2442,7 +2589,7 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label, stretch=0.0):
     xs = [ix + f * iw for f in cols]
     headers = ["Fees Type", "Fees Code", "Amount", "Fine", "Discount", "Total"]
     row_h = 13.5
-    hdr_top = top - 148.0 - g1 - g2 - g3
+    hdr_top = top - 148.0
 
     def _clip(text, limit):
         text = str(text)
@@ -2508,7 +2655,7 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label, stretch=0.0):
         c.line(xe - 2, body_top, xe - 2, hdr_top + row_h)
 
     # ── Payment meta (left) and totals (right) ────────────────────────────────
-    meta_top = body_top - 17 - g4
+    meta_top = body_top - 17
     c.setFont(_PDF_FONT_REG, 7.5)
     c.drawString(ix, meta_top, f"Payment Date: {d['payment_date']}")
     c.setFont(_PDF_FONT_BOLD, 9)
@@ -2520,9 +2667,9 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label, stretch=0.0):
 
     # ── Words / mode / status ─────────────────────────────────────────────────
     c.setFont(_PDF_FONT_REG, 7.5)
-    c.drawCentredString(cx, meta_top - 30.0 - g5, f"In Words : {d['in_words']}")
-    c.drawString(ix, meta_top - 47.3 - g5 - g6, f"Payment Mode : {d['payment_mode']}")
-    c.drawRightString(rx, meta_top - 47.3 - g5 - g6, f"Status: {d['status']}")
+    c.drawCentredString(cx, meta_top - 30.0, f"In Words : {d['in_words']}")
+    c.drawString(ix, meta_top - 47.3, f"Payment Mode : {d['payment_mode']}")
+    c.drawRightString(rx, meta_top - 47.3, f"Status: {d['status']}")
     # Split payment: show what was paid by each mode, e.g. Cash Rs.1,000.00 + Online Rs.2,000.00 = Total Rs.3,000.00
     if d.get("split_parts"):
         line = " + ".join(f"{lbl} {_money(amt)}" for lbl, amt in d["split_parts"]) + f" = Total {_money(d['paid'])}"
@@ -2530,14 +2677,193 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label, stretch=0.0):
         while size > 5.5 and c.stringWidth(line, _PDF_FONT_BOLD, size) > iw:
             size -= 0.25
         c.setFont(_PDF_FONT_BOLD, size)
-        c.drawString(ix, meta_top - 58.0 - g5 - g6, line)
+        c.drawString(ix, meta_top - 58.0, line)
 
 
 
 # ─── Receipt PDF ──────────────────────────────────────────────────────────────
 
-# Pre-printed receipt stock: 21 cm x 13.5 cm, perforated down the middle into two 10.5 cm x 13.5 cm copies.
-_RECEIPT_PAGE = (210 * 72 / 25.4, 135 * 72 / 25.4)
+def _receipt_rows(entries, fee_code) -> list:
+    """Receipt table rows for a set of ledger entries, in due-date order. A month's tuition and e-learning fee print as
+    ONE line (amounts added together). Display only."""
+    rows = []
+    _merge_at = {}   # (month, due date) -> index of that month's tuition row, so e-learning joins it
+    for e in _receipt_display_order(entries):
+        row = {
+            "fees_type": e.get("description", "") or "—",
+            "fees_code": fee_code(e),
+            "amount":    e.get("gross_amount", 0),
+            "fine":      e.get("late_fee_applied", 0),
+            "discount":  e.get("concession_amount", 0),
+            "total":     e.get("net_amount", 0),
+        }
+        key = (str(e.get("month") or ""), str(e.get("due_date") or "")[:10])
+        comp = e.get("fee_component")
+        if comp == "tuition" and key[0]:
+            _merge_at[key] = len(rows)
+        elif comp == "e_learning" and key in _merge_at and key[0]:
+            t = rows[_merge_at[key]]
+            for f in ("amount", "fine", "discount", "total"):
+                t[f] = round(float(t[f] or 0) + float(row[f] or 0), 2)
+            t["fees_type"] = "Tuition + E-Learning Fee"
+            continue
+        rows.append(row)
+    return rows
+
+
+async def _collector_label(collector: str) -> str:
+    """"Collected By" stores the collector's user_id / employee_id (or old free text): show a readable name."""
+    label = "—"
+    if collector:
+        emp = await db.employees.find_one({"$or": [{"employee_id": collector}, {"user_id": collector}]},
+                                          {"_id": 0, "employee_id": 1, "first_name": 1, "last_name": 1})
+        if emp:
+            nm = f"{emp.get('first_name', '')} {emp.get('last_name', '')}".strip()
+            label = f"{nm}({emp['employee_id']})" if nm else emp["employee_id"]
+        else:
+            u = await db.users.find_one({"user_id": collector}, {"_id": 0, "name": 1})
+            if u and u.get("name"):
+                label = u["name"]
+            elif not collector.startswith("user_"):
+                label = collector
+    return label
+
+
+def _render_receipt_pdf(receipt_data: dict):
+    rows = receipt_data["rows"]
+    # ── One landscape A4 page: Office Copy on the left, Student Copy on the right, side by side ─────────
+    # Each copy is drawn at scale k: as large as the half-page allows (up to 1.8x the base text size), and
+    # EVERY fee row is listed. k shrinks only for a long fee list and never below 1.0 (the base size).
+    buffer = io.BytesIO()
+    page_w, page_h = landscape(A4)
+    c = _pdfcanvas.Canvas(buffer, pagesize=landscape(A4))
+    c.setTitle(f"Fee Receipt {receipt_data['payment_id']}")
+
+    margin, gutter, top_margin, bottom_margin = 18, 12, 22, 24
+    copy_w = (page_w - 2 * margin - gutter) / 2
+    avail_h = page_h - top_margin - bottom_margin
+    base_h = 252 + max(0, len(rows) - 1) * 13.5 + (12 if receipt_data["split_parts"] else 0)
+    k = min(1.8, copy_w / 274.5, avail_h / base_h)
+    if k < 1.0:
+        # An extremely long list (about 30+ fee rows): keep the base text size and let the surplus rows
+        # collapse into the existing "+ N more fee line(s)" summary row.
+        k, base_h = 1.0, avail_h
+    base_w = copy_w / k
+    copy_h = base_h * k
+    copy_y = page_h - top_margin - copy_h
+
+    for idx, label in enumerate(("Office Copy", "Student Copy")):
+        c.saveState()
+        c.translate(margin + idx * (copy_w + gutter), copy_y)
+        c.scale(k, k)
+        _draw_receipt_copy(c, 0, 0, base_w, base_h, receipt_data, label)
+        c.restoreState()
+
+    # Dashed vertical cut line between the two copies
+    mid_x = margin + copy_w + gutter / 2
+    c.setStrokeColor(colors.HexColor("#999999"))
+    c.setLineWidth(0.6)
+    c.setDash(4, 3)
+    c.line(mid_x, copy_y - 8, mid_x, copy_y + copy_h + 8)
+    c.setDash()
+    c.saveState()
+    c.translate(mid_x, copy_y + copy_h / 2)
+    c.rotate(90)
+    c.setFont(_PDF_FONT_REG, 6.5)
+    lw = c.stringWidth("CUT HERE", _PDF_FONT_REG, 6.5)
+    c.setFillColor(colors.white)
+    c.rect(-lw / 2 - 4, -3.2, lw + 8, 7.5, stroke=0, fill=1)
+    c.setFillColor(colors.HexColor("#999999"))
+    c.drawCentredString(0, -2, "CUT HERE")
+    c.restoreState()
+    c.showPage()
+    c.save()
+    buffer.seek(0)
+    # FeesReceipt_StudentName.pdf — strip anything that isn't alphanumeric so the
+    # name is safe in a Content-Disposition header and on every filesystem.
+    _safe_name = "".join(
+        ch for ch in receipt_data["student_name"].title() if ch.isalnum()
+    ) or "Student"
+    filename = f"FeesReceipt_{_safe_name}.pdf"
+    return StreamingResponse(
+        buffer, media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'}
+    )
+
+
+@router.get("/fees/receipt/combined/pdf")
+async def download_combined_receipt_pdf(request: Request, student_id: str, ledger_ids: str):
+    """ONE receipt for several fees that were paid separately (e.g. in different sittings): lists every selected paid fee
+    and the receipts they were paid on. Only fully paid fees can be combined. Nothing is recorded or changed."""
+    await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
+    ids = sorted({x.strip() for x in ledger_ids.split(",") if x.strip()})
+    if not ids:
+        raise HTTPException(status_code=400, detail="Select the paid fees to put on one receipt.")
+    if len(ids) > 200:
+        raise HTTPException(status_code=400, detail="Too many fees selected.")
+    student = await db.students.find_one({"student_id": student_id}, {"_id": 0})
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+    entries = await db.student_ledger.find({"ledger_id": {"$in": ids}, "student_id": student_id}, {"_id": 0}).to_list(500)
+    if len(entries) != len(ids):
+        raise HTTPException(status_code=404, detail="Some of the selected fees were not found for this student.")
+    if any(e.get("status") != "paid" for e in entries):
+        raise HTTPException(status_code=400, detail="Only fully paid fees can be put on a combined receipt.")
+
+    pay_ids = sorted({e.get("payment_id") for e in entries if e.get("payment_id")})
+    payments = await db.fee_payments.find({"payment_id": {"$in": pay_ids}, "reversed": {"$ne": True}}, {"_id": 0}).to_list(500)
+
+    def _dmy(v):
+        return _iso_to_dmy(v).replace("/", "-")
+
+    def _fee_code(e):
+        m = e.get("month")
+        if m:
+            try:
+                return datetime.strptime(str(m)[:7], "%Y-%m").strftime("%b")
+            except (ValueError, TypeError):
+                pass
+        return (e.get("fee_component", "") or "").replace("_", " ").title()
+
+    rows = _receipt_rows(entries, _fee_code)
+    grand_total = round(sum(float(r["total"] or 0) for r in rows), 2)
+    paid = round(sum(float(e.get("amount_paid") or e.get("net_amount") or 0) for e in entries), 2)
+    receipts = []
+    for e in sorted(entries, key=lambda x: str(x.get("paid_date") or "")):
+        rn = e.get("receipt_number")
+        if rn and rn not in receipts:
+            receipts.append(rn)
+    ref = (receipts[0] if receipts else "Combined") + (f" +{len(receipts) - 1} more" if len(receipts) > 1 else "")
+    modes = []
+    for pm in payments:
+        lbl = _payment_mode_label(pm.get("payment_method"))
+        if lbl not in modes:
+            modes.append(lbl)
+    collectors = sorted({pm.get("collected_by") for pm in payments if pm.get("collected_by")})
+    last_paid = max((str(e.get("paid_date") or "")[:10] for e in entries), default="")
+    receipt_data = {
+        "payment_id":   ref,
+        "print_date":   datetime.now(timezone.utc).strftime("%d-%m-%Y"),
+        "student_name": f"{student.get('first_name','')} {student.get('last_name','')}".strip() or "—",
+        "father_name":  student.get("parent_name") or "—",
+        "class_name":   student.get("class_name", "") or "—",
+        "section":      student.get("section", "") or "—",
+        "session":      student.get("academic_year") or "—",
+        "admission_no": student.get("admission_number", "") or "—",
+        "rows":         rows,
+        "payment_date": _dmy(last_paid),
+        "collected_by": (await _collector_label(collectors[0])) if len(collectors) == 1 else ("Multiple" if collectors else "—"),
+        "grand_total":  grand_total,
+        "paid":         paid,
+        "in_words":     _amount_in_words(paid),
+        "payment_mode": " + ".join(modes) or "—",
+        "split_parts":  [],
+        "status":       "Paid",
+    }
+    await create_audit_log("fee_payment", student_id, "combined_receipt",
+                           {"ledger_ids": ids, "receipts": receipts, "amount": paid}, await get_current_user(request))
+    return _render_receipt_pdf(receipt_data)
+
 
 @router.get("/fees/receipt/{payment_id}/pdf")
 async def download_receipt_pdf(payment_id: str, request: Request, ledger_id: Optional[str] = None):
@@ -2565,7 +2891,8 @@ async def download_receipt_pdf(payment_id: str, request: Request, ledger_id: Opt
             # All payments that touched this fee — so the receipt lists each
             # part-payment (e.g. Rs.500 + Rs.500) with a running total + balance.
             entry_payments = await db.fee_payments.find(
-                {"student_id": payment["student_id"], "installment_ids": ledger_id}, {"_id": 0}
+                {"student_id": payment["student_id"], "installment_ids": ledger_id,
+                 "reversed": {"$ne": True}, "reversal_of": {"$exists": False}}, {"_id": 0}
             ).to_list(200)
             entry_payments.sort(key=lambda p: str(p.get("payment_date") or p.get("created_at") or ""))
             payment = {
@@ -2602,29 +2929,7 @@ async def download_receipt_pdf(payment_id: str, request: Request, ledger_id: Opt
                 pass
         return (e.get("fee_component", "") or "").replace("_", " ").title()
 
-    rows = []
-    _merge_at = {}   # (month, due date) -> index of that month's tuition row, so e-learning joins it
-    for e in _receipt_display_order(entries):
-        row = {
-            "fees_type": e.get("description", "") or "—",
-            "fees_code": _fee_code(e),
-            "amount":    e.get("gross_amount", 0),
-            "fine":      e.get("late_fee_applied", 0),
-            "discount":  e.get("concession_amount", 0),
-            "total":     e.get("net_amount", 0),
-        }
-        # DISPLAY ONLY: a month's tuition and e-learning fee print as ONE line (amounts added together).
-        key = (str(e.get("month") or ""), str(e.get("due_date") or "")[:10])
-        comp = e.get("fee_component")
-        if comp == "tuition" and key[0]:
-            _merge_at[key] = len(rows)
-        elif comp == "e_learning" and key in _merge_at and key[0]:
-            t = rows[_merge_at[key]]
-            for f in ("amount", "fine", "discount", "total"):
-                t[f] = round(float(t[f] or 0) + float(row[f] or 0), 2)
-            t["fees_type"] = "Tuition + E-Learning Fee"
-            continue
-        rows.append(row)
+    rows = _receipt_rows(entries, _fee_code)
     if not rows:   # defensive: never print an empty table
         rows = [{"fees_type": "Fee Payment", "fees_code": "—",
                  "amount": payment.get("amount", 0), "fine": 0,
@@ -2675,63 +2980,10 @@ async def download_receipt_pdf(payment_id: str, request: Request, ledger_id: Opt
         "in_words":     _amount_in_words(paid),
         "payment_mode": _payment_mode_label(payment.get("payment_method")),
         "split_parts":  _split_parts(payment.get("split_payments")),
-        "status":       "Paid" if paid >= grand_total - 0.01 else "Partial",
+        "status":       "REVERSED" if payment.get("reversed") else ("Paid" if paid >= grand_total - 0.01 else "Partial"),
     }
 
-    # ── One 21 x 13.5 cm sheet: Office Copy on the left, Student Copy on the right, side by side ─────────
-    # Each copy is drawn at scale k: as large as the half-page allows (up to 1.8x the base text size), and
-    # EVERY fee row is listed. k shrinks only for a long fee list and never below 1.0 (the base size).
-    buffer = io.BytesIO()
-    page_w, page_h = _RECEIPT_PAGE
-    c = _pdfcanvas.Canvas(buffer, pagesize=_RECEIPT_PAGE)
-    c.setTitle(f"Fee Receipt {receipt_data['payment_id']}")
-    c.setViewerPreference("PrintScaling", "None")      # print at the true 21 x 13.5 cm, no fit-to-page scaling
-
-    # Pre-printed stock: two 10.5 x 13.5 cm halves split by the perforation at 10.5 cm. Every receipt keeps the same
-    # 8 pt (~2.8 mm) white margin to the paper edge on all sides, and 8 pt each side of the centre cutting line, so no
-    # border touches the paper edge or the perforation.
-    margin, gutter, top_margin, bottom_margin = 8, 16, 8, 8
-    copy_w = (page_w - 2 * margin - gutter) / 2
-    avail_h = page_h - top_margin - bottom_margin
-    base_h = 252 + max(0, len(rows) - 1) * 13.5 + (12 if receipt_data["split_parts"] else 0)
-    k = min(1.8, copy_w / 262.0, avail_h / base_h)
-    natural_h = base_h
-    if k < 1.0:
-        # An extremely long list (about 30+ fee rows): keep the base text size and let the surplus rows
-        # collapse into the existing "+ N more fee line(s)" summary row.
-        k, base_h, natural_h = 1.0, avail_h, avail_h
-    else:
-        base_h = max(base_h, avail_h / k)      # short receipt: grow the box to the full sheet height
-    base_w = copy_w / k
-    copy_h = base_h * k
-    copy_y = page_h - top_margin - copy_h
-
-    for idx, label in enumerate(("Office Copy", "Student Copy")):
-        c.saveState()
-        c.translate(margin + idx * (copy_w + gutter), copy_y)
-        c.scale(k, k)
-        _draw_receipt_copy(c, 0, 0, base_w, base_h, receipt_data, label, stretch=base_h - natural_h)
-        c.restoreState()
-
-    # Centre perforation line at 10.5 cm: a faint dashed guide, drawn over the shared edge of the two copies
-    c.setStrokeColor(colors.HexColor("#999999"))
-    c.setLineWidth(0.5)
-    c.setDash(3, 3)
-    c.line(page_w / 2, 0, page_w / 2, page_h)
-    c.setDash()
-    c.showPage()
-    c.save()
-    buffer.seek(0)
-    # FeesReceipt_StudentName.pdf — strip anything that isn't alphanumeric so the
-    # name is safe in a Content-Disposition header and on every filesystem.
-    _safe_name = "".join(
-        ch for ch in receipt_data["student_name"].title() if ch.isalnum()
-    ) or "Student"
-    filename = f"FeesReceipt_{_safe_name}.pdf"
-    return StreamingResponse(
-        buffer, media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'}
-    )
+    return _render_receipt_pdf(receipt_data)
 
 
 # ─── Receipt (in-app view) ─────────────────────────────────────────────────────

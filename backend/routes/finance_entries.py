@@ -7,7 +7,7 @@ Confirmed defaults
   * No bill attachments.
   * Fee collections feed Income automatically (group "Fees") and paid payroll feeds Expense automatically (group
     "Salaries"), so those two groups are system groups: nobody types entries into them (that would double count).
-  * Accountant rule carried over from fee collection: an accountant cannot back-date; admin can. Nobody can future-date.
+  * Admin and accountant may back-date an entry; nobody can future-date it.
 Reports (Income, Income Group, Expense, Expense Group, Income Expense Balance) read these entries; see fees_reports_extra.
 """
 import re
@@ -140,8 +140,6 @@ async def add_entry(request: Request):
     today = date.today()
     if d > today:
         raise HTTPException(status_code=400, detail="The date cannot be in the future.")
-    if user["role"] == UserRole.ACCOUNTANT and d != today:
-        raise HTTPException(status_code=403, detail="An accountant can only record entries dated today. Ask an admin to back-date.")
     mode = _clean(body.get("payment_mode"), 20).lower() or "cash"
     if mode not in PAYMENT_MODES:
         raise HTTPException(status_code=400, detail="Choose a valid payment mode.")

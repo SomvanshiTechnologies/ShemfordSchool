@@ -5,7 +5,7 @@ import api from '../lib/api';
 import { downloadBlobResponse } from '../lib/download';
 import { getCached, setCached, invalidatePrefix } from '../lib/pageCache';
 import { PAYMENT_METHODS_WITH_POS, fetchPaymentMethods, fmtPaymentMethod } from '../lib/paymentMethods';
-import { clampISODate } from '../lib/dateBounds';
+import { clampISODate, todayISO } from '../lib/dateBounds';
 
 const TopProgressBar = ({ active }) =>
   active ? (
@@ -29,7 +29,7 @@ import {
   Search, CreditCard, FileText, AlertTriangle, Loader2, Mail,
   Settings, TrendingUp, ChevronDown, ChevronRight, CheckCircle2,
   Clock, XCircle, Download, ExternalLink, Printer, Plus, Edit2, RefreshCw, BookOpen,
-  Smartphone, Wifi, WifiOff, X, Trash2
+  Smartphone, Wifi, WifiOff, X, Trash2, Undo2
 } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
 import { RazorpayCheckout } from './RazorpayCheckout';
@@ -550,6 +550,19 @@ const FeesPage = () => {
 
   // `ledgerId` scopes the receipt to a single fee row so the PDF shows exactly
   // that fee (not the other fees that shared the payment).
+  // One receipt for several paid fees (admin / accountant): lists every ticked fee and the receipts they were paid on
+  const openCombinedReceipt = async (studentIdArg, ledgerIds) => {
+    try {
+      const res = await api.get('/fees/receipt/combined/pdf', { params: { student_id: studentIdArg, ledger_ids: ledgerIds.join(',') }, responseType: 'blob' });
+      const url = URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
+      setReceiptPreview({ url, paymentId: null, receiptNumber: 'Combined — nothing is recorded or changed', ledgerId: null, blobRes: res });
+    } catch (err) {
+      let msg = 'Could not create the combined receipt';
+      try { const t = await err.response?.data?.text?.(); msg = JSON.parse(t)?.detail || msg; } catch { /* keep the generic message */ }
+      toast.error(msg);
+    }
+  };
+
   const downloadReceipt = async (paymentId, ledgerId) => {
     try {
       const qs = ledgerId ? `?ledger_id=${encodeURIComponent(ledgerId)}` : '';
@@ -1237,6 +1250,7 @@ const FeesPage = () => {
                   onApplyDiscount={openDiscountFor}
                   onDownloadReceipt={openReceiptPreview}
                   onDownloadEntryReceipt={previewEntryReceipt}
+                  onCombinedReceipt={openCombinedReceipt}
                   onRazorpaySuccess={handleRazorpaySuccess}
                 />
               </>
@@ -1600,6 +1614,7 @@ const FeesPage = () => {
                 onApplyDiscount={openDiscountFor}
                 onDownloadReceipt={openReceiptPreview}
                 onDownloadEntryReceipt={previewEntryReceipt}
+                onCombinedReceipt={openCombinedReceipt}
                 onRazorpaySuccess={handleRazorpaySuccess}
                 readOnly={isParent || isStudent}
               />
@@ -1859,12 +1874,11 @@ const FeesPage = () => {
                 type="date"
                 lang="en-IN"
                 className="mt-1 h-9 text-sm"
-                min={sessionBounds?.start || undefined}
-                max={sessionBounds?.end || undefined}
+                max={todayISO()}
                 value={payForm.payment_date ? ddmmyyyyToIso(payForm.payment_date) : ''}
-                onChange={e => { const iso = clampISODate(e.target.value, { min: sessionBounds?.start, max: sessionBounds?.end }); setPayForm(f => ({ ...f, payment_date: iso ? isoToDDMMYYYY(iso) : '' })); }}
+                onChange={e => { const iso = clampISODate(e.target.value, { max: todayISO() }); setPayForm(f => ({ ...f, payment_date: iso ? isoToDDMMYYYY(iso) : '' })); }}
               />
-              <p className="text-[10px] text-slate-400 mt-1">Pick the date from the calendar. Back-dated payments allowed within this session.</p>
+              <p className="text-[10px] text-slate-400 mt-1">Pick the date from the calendar. Any earlier date can be chosen (a back-dated payment).</p>
             </div>
             {/* Partial amount — only when exactly one entry is selected */}
             {payLedgerIds.length === 1 && (() => {
@@ -2335,7 +2349,7 @@ const FeesPage = () => {
           <DialogHeader className="p-4 border-b">
             <DialogTitle className="flex items-center gap-2">
               <CheckCircle2 className="h-5 w-5 text-green-600" />
-              Payment recorded
+              {receiptPreview?.blobRes ? 'Combined receipt' : 'Payment recorded'}
               {receiptPreview?.receiptNumber && (
                 <span className="text-xs font-mono text-muted-foreground ml-2">
                   Receipt: {receiptPreview.receiptNumber}
@@ -2358,7 +2372,7 @@ const FeesPage = () => {
               <ExternalLink className="h-4 w-4 mr-2" /> Open in new tab
             </Button>
             <Button variant="outline" size="sm"
-                    onClick={() => downloadReceipt(receiptPreview?.paymentId, receiptPreview?.ledgerId)}>
+                    onClick={() => (receiptPreview?.blobRes ? downloadBlobResponse(receiptPreview.blobRes, 'FeesReceipt.pdf') : downloadReceipt(receiptPreview?.paymentId, receiptPreview?.ledgerId))}>
               <Download className="h-4 w-4 mr-2" /> Download
             </Button>
             <Button size="sm" onClick={closeReceiptPreview}>Done</Button>
@@ -2491,10 +2505,32 @@ const FeeTypeDropdown = ({ label, entries, payLedgerIds, setPayLedgerIds }) => {
 
 const LedgerView = ({
   ledger, isAdmin, studentId, payLedgerIds, setPayLedgerIds,
-  onPaySelected, onPayAdmission, onApplyDiscount, onDownloadReceipt, onDownloadEntryReceipt, onRazorpaySuccess, readOnly = false
+  onPaySelected, onPayAdmission, onApplyDiscount, onCombinedReceipt, onDownloadReceipt, onDownloadEntryReceipt, onRazorpaySuccess, readOnly = false
 }) => {
   const [expandedSections, setExpandedSections] = useState({ one_time: true, yearly: true, monthly: true });
   const { user: authUser } = useAuth();
+  // Reverse a payment (admin only): its fees go back to unpaid; the system refunds nothing
+  const canCombine = (authUser?.role === 'admin' || authUser?.role === 'accountant') && !readOnly && !!onCombinedReceipt;
+  const [combineIds, setCombineIds] = useState([]);          // paid fees ticked for ONE combined receipt
+  const toggleCombine = (id) => setCombineIds(cur => (cur.includes(id) ? cur.filter(x => x !== id) : [...cur, id]));
+  const canReverse = authUser?.role === 'admin' && !readOnly;
+  const [revDialog, setRevDialog] = useState(null);       // { paymentId, receipt, fees: [{description, amount}], total }
+  const [revReason, setRevReason] = useState('');
+  const [reversing, setReversing] = useState(false);
+  const submitReversal = async () => {
+    if (!revDialog || reversing) return;
+    if (revReason.trim().length < 3) { toast.error('Please give a reason'); return; }
+    setReversing(true);
+    try {
+      const res = await api.post(`/fees/payments/${revDialog.paymentId}/reverse`, { reason: revReason.trim() });
+      toast.success(res.data.message);
+      setRevDialog(null);
+      setRevReason('');
+      if (onRazorpaySuccess) await onRazorpaySuccess();      // reload this student's fees
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Could not reverse the payment');
+    } finally { setReversing(false); }
+  };
   const canWaive = authUser?.role === 'admin' && !readOnly;                                        // waive a late fee: admin only
   const canDiscount = (authUser?.role === 'admin' || (authUser?.role === 'accountant' && authUser?.can_apply_discount)) && !readOnly;   // admin, or an accountant an admin has allowed
   const [waiveEntry, setWaiveEntry] = useState(null);
@@ -2919,15 +2955,36 @@ const LedgerView = ({
         const dmy = (d) => (d ? (isoToDDMMYYYY(String(d).slice(0, 10)) || d) : '—');
         return (
           <div className="border border-slate-200 rounded-2xl overflow-hidden">
-            <div className="px-4 py-3 bg-slate-50 font-bold text-sm text-slate-900">
-              Payment History
-              <span className="ml-2 text-xs font-normal text-slate-500">{paidRows.length} paid</span>
+            <div className="px-4 py-3 bg-slate-50 font-bold text-sm text-slate-900 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Payment History
+                <span className="ml-2 text-xs font-normal text-slate-500">{paidRows.length} paid</span>
+              </span>
+              {canCombine && (
+                <span className="flex items-center gap-2">
+                  {combineIds.length > 0 && (
+                    <button type="button" className="text-[11px] font-semibold text-slate-500 hover:text-slate-900 underline" onClick={() => setCombineIds([])}>Clear</button>
+                  )}
+                  <Button size="sm" className="h-8 text-xs" disabled={combineIds.length === 0} data-testid="combine-receipt-btn"
+                    onClick={() => onCombinedReceipt(studentId, paidRows.filter(r => combineIds.includes(r.ledger_id)).flatMap(r => r.ids || [r.ledger_id]))}>
+                    <Printer className="h-3 w-3 mr-1.5" />
+                    {combineIds.length > 0 ? `Print one receipt (${combineIds.length} fee${combineIds.length === 1 ? '' : 's'})` : 'Tick fees to print one receipt'}
+                  </Button>
+                </span>
+              )}
             </div>
             <div className="overflow-x-auto">
               <Table>
                 <TableHeader>
                   <TableRow className="bg-white border-b border-slate-100">
-                    {['Receipt No.', 'Description', 'Due Date', 'Paid Date', 'Amount', 'Payment Method', 'TXN ID', 'Receipt'].map(h => (
+                    {canCombine && (
+                      <TableHead className="w-8">
+                        <input type="checkbox" className="rounded cursor-pointer" aria-label="Select all paid fees"
+                          checked={paidRows.length > 0 && paidRows.every(r => combineIds.includes(r.ledger_id))}
+                          onChange={() => setCombineIds(paidRows.every(r => combineIds.includes(r.ledger_id)) ? [] : paidRows.map(r => r.ledger_id))} />
+                      </TableHead>
+                    )}
+                    {['Receipt No.', 'Description', 'Due Date', 'Paid Date', 'Amount', 'Payment Method', 'TXN ID', 'Receipt', ...(canReverse ? ['Reverse'] : [])].map(h => (
                       <TableHead key={h} className="text-[10px] uppercase tracking-wider font-bold text-slate-500">{h}</TableHead>
                     ))}
                   </TableRow>
@@ -2937,6 +2994,13 @@ const LedgerView = ({
                     const pay = payById[e.payment_id] || {};
                     return (
                       <TableRow key={e.ledger_id} className="hover:bg-slate-50" data-testid={`paid-row-${e.ledger_id}`}>
+                        {canCombine && (
+                          <TableCell className="w-8">
+                            <input type="checkbox" className="rounded cursor-pointer" checked={combineIds.includes(e.ledger_id)}
+                              onChange={() => toggleCombine(e.ledger_id)} aria-label={`Include ${(e.description || '').replace(' (seeded due)', '')} on one receipt`}
+                              data-testid={`combine-${e.ledger_id}`} />
+                          </TableCell>
+                        )}
                         <TableCell className="text-xs font-mono font-semibold text-slate-900">{e.receipt_number || pay.receipt_number || '—'}</TableCell>
                         <TableCell className="text-sm font-medium">{(e.description || '').replace(' (seeded due)', '')}</TableCell>
                         <TableCell className="text-xs text-slate-500">{dmy(e.due_date)}</TableCell>
@@ -2950,6 +3014,24 @@ const LedgerView = ({
                             <Download className="h-3 w-3 mr-1" />PDF
                           </Button>
                         </TableCell>
+                        {canReverse && (
+                          <TableCell>
+                            <Button variant="ghost" size="sm" className="h-7 px-2 text-xs text-red-600 hover:text-red-700"
+                              title="Reverse this payment (admin only)" data-testid={`reverse-${e.ledger_id}`}
+                              onClick={() => {
+                                const fees = ['one_time', 'yearly', 'monthly'].flatMap(k => view[k] || [])
+                                  .filter(x => x.status === 'paid' && x.payment_id === e.payment_id);
+                                setRevReason('');
+                                setRevDialog({
+                                  paymentId: e.payment_id, receipt: e.receipt_number || pay.receipt_number || '',
+                                  fees: fees.map(x => ({ description: (x.description || '').replace(' (seeded due)', ''), amount: x.amount_paid || x.net_amount })),
+                                  total: pay.amount || fees.reduce((t, x) => t + Number(x.amount_paid || x.net_amount || 0), 0),
+                                });
+                              }}>
+                              <Undo2 className="h-3 w-3 mr-1" />Reverse
+                            </Button>
+                          </TableCell>
+                        )}
                       </TableRow>
                     );
                   })}
@@ -2959,6 +3041,41 @@ const LedgerView = ({
           </div>
         );
       })()}
+
+      {/* Reverse a payment (admin only) */}
+      <Dialog open={!!revDialog} onOpenChange={(open) => { if (!open && !reversing) setRevDialog(null); }}>
+        <DialogContent className="max-w-md" data-testid="reverse-dialog">
+          <DialogHeader>
+            <DialogTitle>Reverse this payment?</DialogTitle>
+            <DialogDescription>Receipt {revDialog?.receipt}</DialogDescription>
+          </DialogHeader>
+          {revDialog && (
+            <div className="space-y-3 text-sm">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <p className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-1">This payment covered</p>
+                {revDialog.fees.map((f, i) => (
+                  <div key={i} className="flex justify-between"><span>{f.description}</span><span className="font-medium">{fmt(f.amount)}</span></div>
+                ))}
+                <div className="flex justify-between border-t mt-2 pt-1 font-bold"><span>Total</span><span>{fmt(revDialog.total)}</span></div>
+              </div>
+              <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2 text-xs">
+                These fees will go back to <b>unpaid</b>. The system does <b>not refund any money</b> — if the student should get money back, give it to them yourself (for example in cash).
+              </p>
+              <div>
+                <Label className="text-xs font-bold uppercase tracking-wider">Reason <span className="text-red-500">*</span></Label>
+                <Input className="mt-1 h-9 text-sm" value={revReason} onChange={e => setRevReason(e.target.value)}
+                  placeholder="e.g. Collected from the wrong student" data-testid="reverse-reason" />
+              </div>
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRevDialog(null)} disabled={reversing}>Cancel</Button>
+            <Button className="bg-red-600 hover:bg-red-700 text-white" onClick={submitReversal} disabled={reversing} data-testid="reverse-confirm">
+              {reversing ? <Loader2 className="h-3 w-3 mr-2 animate-spin" /> : <Undo2 className="h-3 w-3 mr-2" />}Reverse payment
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };

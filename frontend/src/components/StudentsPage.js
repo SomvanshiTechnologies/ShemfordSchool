@@ -150,6 +150,9 @@ const StudentsPage = () => {
   const [onbErrors, setOnbErrors] = useState({});
   const [onbSkipDocs, setOnbSkipDocs] = useState(false);
   // Admission number: blank = the next automatic number (shown as a hint); an admin may type their own
+  // Back-dated admission / payment: any past date can be picked (never a future one)
+  const [onbAdmissionDate, setOnbAdmissionDate] = useState(todayISO());
+  const [onbPayDate, setOnbPayDate] = useState('');         // blank = follows the admission date
   const [onbAdmNo, setOnbAdmNo] = useState('');
   const [onbNextAdmNo, setOnbNextAdmNo] = useState('');
   // Optional discount given at admission (admin only): a fixed rupee amount off the new student's unpaid fees
@@ -265,6 +268,8 @@ const StudentsPage = () => {
   // ===== ONBOARDING WIZARD =====
   const resetOnboarding = () => {
     setOnbStep(1);
+    setOnbAdmissionDate(todayISO());
+    setOnbPayDate('');
     setOnbAdmNo('');
     setOnbDiscount({ category_id: '', amount: '', reason: '' });
     setOnbId(null);
@@ -429,6 +434,7 @@ const StudentsPage = () => {
       const res = await api.post(`/onboarding/${onbId}/complete`, {
         admin_override: onbSkipDocs,
         ...(onbAdmNo.trim() && onbAdmNo.trim() !== onbNextAdmNo ? { admission_number: onbAdmNo.trim() } : {}),
+        admission_date: onbAdmissionDate,
         ...(onbDiscAmt > 0 ? { discount: { category_id: onbDiscount.category_id, amount: onbDiscAmt, reason: onbDiscount.reason } } : {}),
       });
       const admissionResult = res.data;
@@ -445,6 +451,7 @@ const StudentsPage = () => {
             payment_method: onbPayment.method,
             transaction_id: onbPayment.transaction_id || undefined,
             remarks: onbPayment.remarks || 'Collected at admission',
+            payment_date: onbPayDate || onbAdmissionDate,
           };
           // Partial collection — any positive amount below the total due.
           const partial = parseFloat(onbPayment.partial_amount);
@@ -1328,6 +1335,13 @@ const StudentsPage = () => {
                   {onbAdmNo && onbAdmNo !== onbNextAdmNo ? 'Manual number — it must be unique.' : 'Automatic number for this admission. Overwrite it to use your own (it must be unique).'}
                 </p>
               </div>
+              <div className="space-y-1" data-testid="onb-admission-date-field">
+                <Label>Admission Date</Label>
+                <Input type="date" lang="en-IN" max={todayISO()} value={onbAdmissionDate}
+                  onChange={(e) => { setOnbAdmissionDate(clampISODate(e.target.value, { max: todayISO() }) || todayISO()); }}
+                  data-testid="onb-admission-date" />
+                <p className="text-[11px] text-slate-500">Today by default. Pick an earlier date to record a back-dated admission.</p>
+              </div>
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-1">
                   <Label>First Name <span className="text-red-500">*</span></Label>
@@ -1788,6 +1802,12 @@ const StudentsPage = () => {
                       <p className="text-[10px] text-slate-400 mt-1">
                         Total due at admission: Rs.{onbAdmissionDue(onbFeeData.admission_time_fee).toLocaleString()}. Enter a smaller amount for a partial payment — the balance stays due.
                       </p>
+                    </div>
+                    <div>
+                      <Label className="text-xs font-bold uppercase tracking-wider">Payment Date</Label>
+                      <Input type="date" lang="en-IN" className="mt-1 h-9 text-sm" max={todayISO()} value={onbPayDate || onbAdmissionDate}
+                        onChange={e => setOnbPayDate(clampISODate(e.target.value, { max: todayISO() }))} data-testid="onb-payment-date" />
+                      <p className="text-[10px] text-slate-400 mt-1">Same as the admission date unless you change it. A past date records a back-dated payment.</p>
                     </div>
                     <div>
                       <Label className="text-xs font-bold uppercase tracking-wider">Payment Method *</Label>
