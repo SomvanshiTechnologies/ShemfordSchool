@@ -74,6 +74,23 @@ const REQUIRED_DOCUMENTS = [
 ];
 
 // Classes that require stream selection — must match backend CLASSES_WITH_STREAMS exactly
+// The fee table shows a month's tuition and e-learning as ONE line (amounts added together).
+function mergeMonthlyRows(rows) {
+  const out = [];
+  let monthly = null;
+  (rows || []).forEach((r) => {
+    if (r.fee_type === 'monthly' && r.fee_component === 'tuition') {
+      monthly = { ...r, label: /E-Learning/.test(r.label) ? r.label : r.label.replace('Tuition', 'Tuition + E-Learning') };
+      out.push(monthly);
+    } else if (r.fee_type === 'monthly' && r.fee_component === 'e_learning' && monthly && (monthly.month || '') === (r.month || '')) {
+      ['gross_amount', 'discount_amount', 'net_amount', 'sibling_discount_amount'].forEach((k) => { monthly[k] = (monthly[k] || 0) + (r[k] || 0); });
+    } else {
+      out.push(r);
+    }
+  });
+  return out;
+}
+
 const STREAMS_FOR_CLASS = ['11th', '12th'];
 // For 11th/12th the section IS the stream — we override the section options
 // to Science / Humanities instead of using the colour-named sections from
@@ -517,7 +534,7 @@ const StudentsPage = () => {
     try {
       const res = await api.get(`/fees/receipt/${paymentId}/pdf`, { responseType: 'blob' });
       const url = URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
-      setReceiptPreview({ url, paymentId, receiptNumber });
+      setReceiptPreview({ url, paymentId, receiptNumber, blobRes: res });
       // "Complete Admission & Print": open the receipt in a new tab so it can be printed straight away.
       if (openTab && !openReceiptTab(url)) toast.info(RECEIPT_TAB_BLOCKED_MSG);
     } catch {
@@ -1698,7 +1715,7 @@ const StudentsPage = () => {
                       </tr>
                     </thead>
                     <tbody>
-                      {onbFeeData.fee_breakdown.map((fee, idx) => (
+                      {mergeMonthlyRows(onbFeeData.fee_breakdown).map((fee, idx) => (
                         <tr key={idx} className="border-b border-slate-50">
                           <td className="px-3 py-2">
                             {fee.label}
@@ -2005,7 +2022,7 @@ const StudentsPage = () => {
                     onClick={() => receiptPreview?.url && window.open(receiptPreview.url, '_blank')}>
               <ExternalLink className="h-4 w-4 mr-2" /> Open in new tab
             </Button>
-            <Button variant="outline" size="sm" onClick={() => downloadReceipt(receiptPreview?.paymentId)}>
+            <Button variant="outline" size="sm" onClick={() => (receiptPreview?.blobRes ? downloadBlobResponse(receiptPreview.blobRes, 'FeesReceipt.pdf') : downloadReceipt(receiptPreview?.paymentId))}>
               <Download className="h-4 w-4 mr-2" /> Download
             </Button>
             <Button size="sm" onClick={closeReceiptPreview}>Done</Button>

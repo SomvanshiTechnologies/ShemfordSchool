@@ -501,18 +501,19 @@ def build_admission_fee_breakdown(cfg: dict, is_sibling: bool, months: Optional[
     # months, one Tuition and one E-Learning row for each picked month.
     tuition = cfg.get("monthly_tuition", 0)
     e_learning = cfg.get("e_learning_fee", 0)
+    tname = "Tuition + E-Learning" if cfg.get("monthly_fee_combined") else "Tuition"
     disc = min(sibling_tuit_disc, tuition) if (tuition > 0 and sibling_tuit_disc) else 0   # never more than the tuition
     if months is not None:
         for m in months:
             if tuition > 0:
-                items.append({"fee_component": "tuition", "fee_type": "monthly", "month": m, "label": f"Tuition — {month_label(m)}",
+                items.append({"fee_component": "tuition", "fee_type": "monthly", "month": m, "label": f"{tname} — {month_label(m)}",
                               "gross_amount": tuition, "discount_amount": disc, "net_amount": tuition - disc, "sibling_discount_amount": disc})
             if e_learning > 0:
                 items.append({"fee_component": "e_learning", "fee_type": "monthly", "month": m, "label": f"E-Learning — {month_label(m)}",
                               "gross_amount": e_learning, "discount_amount": 0, "net_amount": e_learning, "sibling_discount_amount": 0})
     else:
         if tuition > 0:
-            items.append({"fee_component": "tuition", "fee_type": "monthly", "label": "Tuition (1st Month)",
+            items.append({"fee_component": "tuition", "fee_type": "monthly", "label": f"{tname} (1st Month)",
                           "gross_amount": tuition, "discount_amount": disc, "net_amount": tuition - disc, "sibling_discount_amount": disc})
         if e_learning > 0:
             items.append({"fee_component": "e_learning", "fee_type": "monthly", "label": "E-Learning (1st Month)",
@@ -641,7 +642,7 @@ async def create_admission_ledger(student: dict, cfg: dict, academic_year: str, 
             due_date = _due_date(month_str, due_day)
             month_names = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
                            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-            desc = f"Tuition — {month_names[int(mn)]} {yr}"
+            desc = f"{'Tuition + E-Learning' if cfg.get('monthly_fee_combined') else 'Tuition'} — {month_names[int(mn)]} {yr}"
             entry = StudentLedgerEntry(
                 student_id=student_id,
                 admission_number=admission_number,
@@ -801,7 +802,8 @@ async def create_fee_component_config(request: Request):
         lab_fee=float(body.get("lab_fee", 0)),
         ai_robotics_fee=float(body.get("ai_robotics_fee", 0)),
         monthly_tuition=float(body.get("monthly_tuition", 0)),
-        e_learning_fee=float(body.get("e_learning_fee", 0)),
+        e_learning_fee=0.0 if body.get("monthly_fee_combined") else float(body.get("e_learning_fee", 0)),
+        monthly_fee_combined=bool(body.get("monthly_fee_combined", False)),
         upgradation_fee=float(body.get("upgradation_fee", 0)),
         due_day=int(body.get("due_day", 10)),
         late_fee=eff_rate,
@@ -863,11 +865,13 @@ async def update_fee_component_config(config_id: str, request: Request):
     allowed_fields = [
         "registration_fee", "admission_fee", "caution_deposit",
         "annual_charge", "activity_fee", "exam_fee", "lab_fee", "ai_robotics_fee",
-        "monthly_tuition", "e_learning_fee", "upgradation_fee",
+        "monthly_tuition", "e_learning_fee", "monthly_fee_combined", "upgradation_fee",
         "due_day", "late_fee", "late_fee_enabled",
         "sibling_admission_discount_amount", "sibling_tuition_discount_amount", "notes"
     ]
     update = {k: body[k] for k in allowed_fields if k in body}
+    if update.get("monthly_fee_combined") or (cfg.get("monthly_fee_combined") and "monthly_fee_combined" not in update):
+        update["e_learning_fee"] = 0            # the one monthly amount already includes e-learning
     fine_rate_changed = "late_fee" in body and float(body.get("late_fee") or 0) != float(cfg.get("late_fee") or 0)
     update.pop("late_fee", None)            # the fine is institution-wide: handled below for every configuration
     update.pop("late_fee_enabled", None)
@@ -1521,7 +1525,7 @@ async def generate_monthly_fees(request: Request):
             academic_year=academic_year,
             fee_component="tuition",
             fee_type="monthly",
-            description=desc,
+            description=(f"Tuition + E-Learning — {month_names[int(mn)]} {yr}" if (cfg or {}).get("monthly_fee_combined") else desc),
             month=month_str,
             gross_amount=tuition,
             concession_amount=disc_amt,
@@ -1953,6 +1957,8 @@ async def get_due_chart(
     comps = [s.strip() for s in (fee_selections or "").split(",") if s.strip()]
     if fee_component and fee_component not in comps:
         comps.append(fee_component)
+    if "tuition" in comps and "e_learning" not in comps:
+        comps.append("e_learning")               # one 'Tuition + E-Learning' fee: older months were billed as two entries
     if len(comps) == 1:
         ledger_match["fee_component"] = comps[0]
     elif len(comps) > 1:
@@ -2729,53 +2735,73 @@ async def _collector_label(collector: str) -> str:
     return label
 
 
-def _render_receipt_pdf(receipt_data: dict):
+def _sheet_position(value) -> str:
+    v = str(value or "top").strip().lower()
+    if v not in ("top", "bottom", "both"):
+        raise HTTPException(status_code=400, detail="position must be top, bottom or both")
+    return v
+
+
+def _render_receipt_pdf(receipt_data: dict, position: str = "top"):
     rows = receipt_data["rows"]
-    # ── One landscape A4 page: Office Copy on the left, Student Copy on the right, side by side ─────────
-    # Each copy is drawn at scale k: as large as the half-page allows (up to 1.8x the base text size), and
-    # EVERY fee row is listed. k shrinks only for a long fee list and never below 1.0 (the base size).
+    # ── One portrait A4 sheet that can serve TWO students: each receipt is a row [Office Copy | Student Copy], printed on
+    # the TOP half, the BOTTOM half, or both halves (the same receipt twice). A half-used sheet can be fed again for the
+    # next student. Every copy is a 10 cm wide x 13.5 cm tall box. The text is scaled to the box width, and shrinks (never below
+    # 0.75x) only for a long fee list; a list longer than that collapses into the "+ N more fee line(s)" row.
     buffer = io.BytesIO()
-    page_w, page_h = landscape(A4)
-    c = _pdfcanvas.Canvas(buffer, pagesize=landscape(A4))
+    page_w, page_h = A4
+    c = _pdfcanvas.Canvas(buffer, pagesize=A4)
     c.setTitle(f"Fee Receipt {receipt_data['payment_id']}")
 
-    margin, gutter, top_margin, bottom_margin = 18, 12, 22, 24
-    copy_w = (page_w - 2 * margin - gutter) / 2
-    avail_h = page_h - top_margin - bottom_margin
+    box_w, box_h = 10 * 72 / 2.54, 13.5 * 72 / 2.54                  # 10 cm x 13.5 cm
+    gutter, row_gap = page_w - 2 * box_w - 2 * 8, 16                  # 8 pt side margins; the rest is the gap between copies
+    margin = 8
+    top_margin = (page_h - 2 * box_h - row_gap) / 2
     base_h = 252 + max(0, len(rows) - 1) * 13.5 + (12 if receipt_data["split_parts"] else 0)
-    k = min(1.8, copy_w / 274.5, avail_h / base_h)
-    if k < 1.0:
-        # An extremely long list (about 30+ fee rows): keep the base text size and let the surplus rows
-        # collapse into the existing "+ N more fee line(s)" summary row.
-        k, base_h = 1.0, avail_h
-    base_w = copy_w / k
-    copy_h = base_h * k
-    copy_y = page_h - top_margin - copy_h
+    k = min(1.8, box_w / 274.5, box_h / base_h)
+    if k < 0.75:
+        k = 0.75                                                       # a very long list: surplus rows collapse into one line
+    draw_w, draw_h = box_w / k, box_h / k
 
-    for idx, label in enumerate(("Office Copy", "Student Copy")):
-        c.saveState()
-        c.translate(margin + idx * (copy_w + gutter), copy_y)
-        c.scale(k, k)
-        _draw_receipt_copy(c, 0, 0, base_w, base_h, receipt_data, label)
-        c.restoreState()
+    all_tops = [page_h - top_margin, page_h - top_margin - box_h - row_gap]
+    row_tops = {"top": all_tops[:1], "bottom": all_tops[1:], "both": all_tops}[position]
+    for row_top in row_tops:
+        for idx, label in enumerate(("Office Copy", "Student Copy")):
+            c.saveState()
+            c.translate(margin + idx * (box_w + gutter), row_top - box_h)
+            c.scale(k, k)
+            _draw_receipt_copy(c, 0, 0, draw_w, draw_h, receipt_data, label)
+            c.restoreState()
 
-    # Dashed vertical cut line between the two copies
-    mid_x = margin + copy_w + gutter / 2
+    # Dashed cut lines: one vertical between the two copies, one horizontal between the two rows
     c.setStrokeColor(colors.HexColor("#999999"))
     c.setLineWidth(0.6)
     c.setDash(4, 3)
-    c.line(mid_x, copy_y - 8, mid_x, copy_y + copy_h + 8)
+    mid_x = margin + box_w + gutter / 2
+    mid_y = page_h - top_margin - box_h - row_gap / 2
+    for row_top in row_tops:
+        c.line(mid_x, row_top + 6, mid_x, row_top - box_h - 6)
+    if position != "bottom":
+        c.line(margin - 4, mid_y, page_w - margin + 4, mid_y)      # the line between the two students (printed once, with the top half)
     c.setDash()
-    c.saveState()
-    c.translate(mid_x, copy_y + copy_h / 2)
-    c.rotate(90)
-    c.setFont(_PDF_FONT_REG, 6.5)
-    lw = c.stringWidth("CUT HERE", _PDF_FONT_REG, 6.5)
-    c.setFillColor(colors.white)
-    c.rect(-lw / 2 - 4, -3.2, lw + 8, 7.5, stroke=0, fill=1)
-    c.setFillColor(colors.HexColor("#999999"))
-    c.drawCentredString(0, -2, "CUT HERE")
-    c.restoreState()
+
+    def _cut_label(x, y, rotate):
+        c.saveState()
+        c.translate(x, y)
+        if rotate:
+            c.rotate(90)
+        c.setFont(_PDF_FONT_REG, 6.5)
+        lw = c.stringWidth("CUT HERE", _PDF_FONT_REG, 6.5)
+        c.setFillColor(colors.white)
+        c.rect(-lw / 2 - 4, -3.2, lw + 8, 7.5, stroke=0, fill=1)
+        c.setFillColor(colors.HexColor("#999999"))
+        c.drawCentredString(0, -2, "CUT HERE")
+        c.restoreState()
+
+    for row_top in row_tops:
+        _cut_label(mid_x, row_top - box_h / 2, True)
+    if position != "bottom":
+        _cut_label(page_w / 2, mid_y, False)
     c.showPage()
     c.save()
     buffer.seek(0)
@@ -2792,7 +2818,7 @@ def _render_receipt_pdf(receipt_data: dict):
 
 
 @router.get("/fees/receipt/combined/pdf")
-async def download_combined_receipt_pdf(request: Request, student_id: str, ledger_ids: str):
+async def download_combined_receipt_pdf(request: Request, student_id: str, ledger_ids: str, position: str = "top"):
     """ONE receipt for several fees that were paid separately (e.g. in different sittings): lists every selected paid fee
     and the receipts they were paid on. Only fully paid fees can be combined. Nothing is recorded or changed."""
     await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
@@ -2862,11 +2888,11 @@ async def download_combined_receipt_pdf(request: Request, student_id: str, ledge
     }
     await create_audit_log("fee_payment", student_id, "combined_receipt",
                            {"ledger_ids": ids, "receipts": receipts, "amount": paid}, await get_current_user(request))
-    return _render_receipt_pdf(receipt_data)
+    return _render_receipt_pdf(receipt_data, _sheet_position(position))
 
 
 @router.get("/fees/receipt/{payment_id}/pdf")
-async def download_receipt_pdf(payment_id: str, request: Request, ledger_id: Optional[str] = None):
+async def download_receipt_pdf(payment_id: str, request: Request, ledger_id: Optional[str] = None, position: str = "top"):
     await get_current_user(request)
 
     payment = await db.fee_payments.find_one({"payment_id": payment_id}, {"_id": 0})
@@ -2983,7 +3009,7 @@ async def download_receipt_pdf(payment_id: str, request: Request, ledger_id: Opt
         "status":       "REVERSED" if payment.get("reversed") else ("Paid" if paid >= grand_total - 0.01 else "Partial"),
     }
 
-    return _render_receipt_pdf(receipt_data)
+    return _render_receipt_pdf(receipt_data, _sheet_position(position))
 
 
 # ─── Receipt (in-app view) ─────────────────────────────────────────────────────

@@ -277,6 +277,8 @@ class FeeComponentConfig(BaseModel):
     # Monthly fees
     monthly_tuition: float = 0
     e_learning_fee: float = 0  # E-Learning / Digital Education, billed monthly alongside tuition
+    # One monthly amount that already includes e-learning: monthly_tuition holds the whole figure, e_learning_fee stays 0
+    monthly_fee_combined: bool = False
     # Upgradation (charged when moving to next class mid-year or on promotion)
     upgradation_fee: float = 0
     # Payment settings

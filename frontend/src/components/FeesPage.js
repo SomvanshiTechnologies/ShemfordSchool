@@ -46,8 +46,7 @@ const FEE_COMPONENTS = [
   { key: 'exam_fee', label: 'Exam Fee', type: 'yearly', tip: 'Charged once per academic year' },
   { key: 'lab_fee', label: 'Lab Fee', type: 'yearly', tip: 'For science/computer streams and classes 9–12' },
   { key: 'ai_robotics_fee', label: 'AI & Robotics Fee', type: 'yearly', tip: 'Yearly AI & Robotics fee (Class IX & X only)' },
-  { key: 'monthly_tuition', label: 'Monthly Tuition', type: 'monthly', tip: '1st month collected at admission; sibling discount applies, per Fee Config' },
-  { key: 'e_learning_fee', label: 'E-Learning Fee (Digital Education)', type: 'monthly', tip: 'Billed every month alongside tuition; 1st month collected at admission' },
+  { key: 'monthly_tuition', label: 'Monthly Fee (Tuition + E-Learning)', type: 'monthly', tip: 'One amount per month, tuition and e-learning together; 1st month collected at admission; sibling discount applies, per Fee Config' },
   { key: 'upgradation_fee', label: 'Upgradation Fee', type: 'one_time', tip: 'Charged when student is promoted to next class' },
   { key: 'late_fee', label: 'Fine per Day (Tuition)', type: 'monthly', tip: 'Charged for every day after the due date, on tuition only, with no maximum. Leave 0 for no fine.' },
 ];
@@ -369,7 +368,8 @@ const FeesPage = () => {
   const openConfigDialog = (existing = null, classDefault = '') => {
     if (existing) {
       setEditingConfig(existing);
-      setConfigForm({ ...existing });
+      // one monthly amount: an older configuration's tuition + e-learning are shown (and saved) added together
+      setConfigForm({ ...existing, monthly_tuition: (Number(existing.monthly_tuition) || 0) + (Number(existing.e_learning_fee) || 0), e_learning_fee: 0, monthly_fee_combined: true });
     } else {
       setEditingConfig(null);
       setConfigForm({
@@ -378,7 +378,7 @@ const FeesPage = () => {
         academic_year: selectedYear,
         registration_fee: 0, admission_fee: 0, caution_deposit: 0,
         annual_charge: 0, activity_fee: 0, exam_fee: 0, lab_fee: 0,
-        monthly_tuition: 0, e_learning_fee: 0, upgradation_fee: 0,
+        monthly_tuition: 0, e_learning_fee: 0, monthly_fee_combined: true, upgradation_fee: 0,
         due_day: 10, grace_days: 0, late_fee: 0, late_fee_enabled: false,
         sibling_admission_discount_amount: 0,
         sibling_tuition_discount_amount: 0,
@@ -555,7 +555,7 @@ const FeesPage = () => {
     try {
       const res = await api.get('/fees/receipt/combined/pdf', { params: { student_id: studentIdArg, ledger_ids: ledgerIds.join(',') }, responseType: 'blob' });
       const url = URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
-      setReceiptPreview({ url, paymentId: null, receiptNumber: 'Combined — nothing is recorded or changed', ledgerId: null, blobRes: res });
+      setReceiptPreview({ url, paymentId: null, receiptNumber: 'Combined — nothing is recorded or changed', ledgerId: null, blobRes: res, combined: true });
     } catch (err) {
       let msg = 'Could not create the combined receipt';
       try { const t = await err.response?.data?.text?.(); msg = JSON.parse(t)?.detail || msg; } catch { /* keep the generic message */ }
@@ -597,10 +597,9 @@ const FeesPage = () => {
   const openReceiptPreview = async (paymentId, receiptNumber, ledgerId, openTab = false) => {
     if (!paymentId) return;
     try {
-      const qs = ledgerId ? `?ledger_id=${encodeURIComponent(ledgerId)}` : '';
-      const res = await api.get(`/fees/receipt/${paymentId}/pdf${qs}`, { responseType: 'blob' });
+      const res = await api.get(`/fees/receipt/${paymentId}/pdf`, { params: ledgerId ? { ledger_id: ledgerId } : {}, responseType: 'blob' });
       const url = URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
-      setReceiptPreview({ url, paymentId, receiptNumber, ledgerId });
+      setReceiptPreview({ url, paymentId, receiptNumber, ledgerId, blobRes: res });
       // Right after a payment: open the receipt in a new tab so it can be printed immediately.
       if (openTab && !openReceiptTab(url)) toast.info(RECEIPT_TAB_BLOCKED_MSG);
     } catch {
@@ -999,7 +998,7 @@ const FeesPage = () => {
                 <Table>
                   <TableHeader>
                     <TableRow className="bg-slate-50">
-                      {['Class', 'Stream', 'Registration', 'Admission', 'Caution', 'Annual', 'Activity', 'Exam', 'Lab', 'Monthly Tuition', 'E-Learning', 'Late Fee', 'Actions'].map(h => (
+                      {['Class', 'Stream', 'Registration', 'Admission', 'Caution', 'Annual', 'Activity', 'Exam', 'Lab', 'Monthly Fee (Tuition + E-Learning)', 'Late Fee', 'Actions'].map(h => (
                         <TableHead key={h} className="text-[10px] uppercase tracking-wider font-bold text-slate-500 whitespace-nowrap">{h}</TableHead>
                       ))}
                     </TableRow>
@@ -1013,11 +1012,14 @@ const FeesPage = () => {
                             <span className="text-xs capitalize px-2 py-0.5 bg-indigo-50 text-indigo-700 rounded">{cfg.stream}</span>
                           ) : <span className="text-slate-500">—</span>}
                         </TableCell>
-                        {['registration_fee', 'admission_fee', 'caution_deposit', 'annual_charge', 'activity_fee', 'exam_fee', 'lab_fee', 'monthly_tuition', 'e_learning_fee'].map(k => (
-                          <TableCell key={k} className="text-sm">
-                            {cfg[k] > 0 ? fmt(cfg[k]) : <span className="text-[#CCC]">—</span>}
-                          </TableCell>
-                        ))}
+                        {['registration_fee', 'admission_fee', 'caution_deposit', 'annual_charge', 'activity_fee', 'exam_fee', 'lab_fee', 'monthly_tuition'].map(k => {
+                          const v = k === 'monthly_tuition' ? (Number(cfg.monthly_tuition) || 0) + (Number(cfg.e_learning_fee) || 0) : cfg[k];
+                          return (
+                            <TableCell key={k} className="text-sm">
+                              {v > 0 ? fmt(v) : <span className="text-[#CCC]">—</span>}
+                            </TableCell>
+                          );
+                        })}
                         <TableCell className="text-sm">
                           {cfg.late_fee_enabled && cfg.late_fee > 0 ? (
                             <span className="text-red-600">{fmt(cfg.late_fee)}/day</span>
@@ -1339,7 +1341,7 @@ const FeesPage = () => {
                   e_learning_fee: 'e_learning',
                   upgradation_fee: 'upgradation',
                 };
-                const COMPONENT_LABELS = { monthly_tuition: 'Tuition Fee' };
+                const COMPONENT_LABELS = { monthly_tuition: 'Tuition + E-Learning Fee' };
                 const feeOpts = FEE_COMPONENTS
                   .filter(c => KEY_TO_COMPONENT[c.key])
                   .map(c => ({
@@ -1758,8 +1760,8 @@ const FeesPage = () => {
                 testId="sibling-admission"
               />
               <SiblingDiscountField
-                label="Sibling — Tuition Disc"
-                baseLabel="Monthly Tuition"
+                label="Sibling — Monthly Fee Disc"
+                baseLabel="Monthly Fee"
                 base={configForm.monthly_tuition}
                 amount={configForm.sibling_tuition_discount_amount}
                 onAmountChange={(v) => setConfigForm(f => ({ ...f, sibling_tuition_discount_amount: v }))}
@@ -2349,7 +2351,7 @@ const FeesPage = () => {
           <DialogHeader className="p-4 border-b">
             <DialogTitle className="flex items-center gap-2">
               <CheckCircle2 className="h-5 w-5 text-green-600" />
-              {receiptPreview?.blobRes ? 'Combined receipt' : 'Payment recorded'}
+              {receiptPreview?.combined ? 'Combined receipt' : 'Payment recorded'}
               {receiptPreview?.receiptNumber && (
                 <span className="text-xs font-mono text-muted-foreground ml-2">
                   Receipt: {receiptPreview.receiptNumber}
@@ -2799,7 +2801,7 @@ const LedgerView = ({
       {[
         { key: 'one_time', label: 'One-Time Fees', desc: 'Registration · Admission · Caution Deposit' },
         { key: 'yearly', label: 'Yearly Fees', desc: 'Annual · Activity · Exam · Lab' },
-        { key: 'monthly', label: 'Monthly Tuition', desc: '12 installments' },
+        { key: 'monthly', label: 'Monthly Fees (Tuition + E-Learning)', desc: '12 installments' },
       ].map(sec => {
         // Paid fees are listed in Payment History below; these tabs show only what is still due.
         const entries = (view[sec.key] || []).filter(e => e.status !== 'paid');

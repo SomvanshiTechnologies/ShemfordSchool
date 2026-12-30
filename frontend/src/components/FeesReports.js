@@ -210,7 +210,7 @@ const DURATIONS = [
 // tuition (matched by due-date month, any year) + each fee component.
 // Value format: "tuition:MM" for a month, or a bare fee_component id.
 const FEE_TYPES = [
-  { value: 'tuition', label: 'Tuition Fee' },
+  { value: 'tuition', label: 'Tuition + E-Learning Fee' },
   { value: 'admission', label: 'Admission Fee' },
   { value: 'registration', label: 'Registration Fee' },
   { value: 'annual_charge', label: 'Annual Charge' },
@@ -218,7 +218,6 @@ const FEE_TYPES = [
   { value: 'exam_fee', label: 'Exam Fee' },
   { value: 'lab_fee', label: 'Lab Fee' },
   { value: 'ai_robotics_fee', label: 'AI & Robotics Fee' },
-  { value: 'e_learning', label: 'E-Learning Fee' },
   { value: 'caution_deposit', label: 'Caution Deposit' },
   { value: 'upgradation', label: 'Upgradation Fee' },
 ];
