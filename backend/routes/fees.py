@@ -2357,7 +2357,7 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label, stretch=0.0):
     c.rect(x, y, w, h)
 
     top = y + h - 12
-    g1, g2, g3, g4, g5, g6 = (stretch * f for f in (.15, .12, .15, .18, .18, .22))
+    g1, g2, g3, g4, g5, g6 = (stretch * f for f in (0, 0, .10, .30, .30, .30))
     c.setFillColor(colors.black)
 
     # ── Payment id + print date (reference: 9pt, baseline at the block top) ───

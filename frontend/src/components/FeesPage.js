@@ -189,6 +189,7 @@ const FeesPage = () => {
   const emptyConcessionForm = { student_id: '', concession_percent: '', reason: '', category_id: '' };
   const [concessionForm, setConcessionForm] = useState(emptyConcessionForm);
   const [concessionCategories, setConcessionCategories] = useState(null);   // enabled categories, loaded from the API
+  const [discountLocked, setDiscountLocked] = useState(false);   // opened from a student's own page: student is fixed, no search
   const [concessionTried, setConcessionTried] = useState(false);            // show validation only after a submit attempt
   const [concessionStudentSearch, setConcessionStudentSearch] = useState('');
   const [applyingConcession, setApplyingConcession] = useState(false);
@@ -619,6 +620,15 @@ const FeesPage = () => {
       .catch(() => setConcessionCategories([]));
   }, [showConcessionDialog]);
 
+  // Opens the discount form for the student whose fees are on screen (admin only; the server enforces it too).
+  const openDiscountFor = (sid) => {
+    setConcessionForm({ ...emptyConcessionForm, student_id: sid });
+    setConcessionStudentSearch('');
+    setConcessionTried(false);
+    setDiscountLocked(true);
+    setShowConcessionDialog(true);
+  };
+
   const applyConcession = async () => {
     setConcessionTried(true);
     if (!concessionForm.student_id) { toast.error('Select a student'); return; }
@@ -639,6 +649,9 @@ const FeesPage = () => {
         category_id: concessionForm.category_id,
       });
       toast.success(res.data.message);
+      // Reload the open student's fees so the discount shows straight away
+      const lr = await api.get(`/fees/ledger/${concessionForm.student_id}`).catch(() => null);
+      if (lr && concessionForm.student_id === selectedStudentIdRef.current) setStudentLedger(lr.data);
       setShowConcessionDialog(false);
       setConcessionForm(emptyConcessionForm);
       setConcessionStudentSearch('');
@@ -1209,6 +1222,7 @@ const FeesPage = () => {
                   setPayLedgerIds={setPayLedgerIds}
                   onPaySelected={() => { setPayForm(freshPayForm()); setShowPayDialog(true); }}
                   onPayAdmission={() => setShowAdmissionPayDialog(true)}
+                  onApplyDiscount={openDiscountFor}
                   onDownloadReceipt={openReceiptPreview}
                   onDownloadEntryReceipt={previewEntryReceipt}
                   onRazorpaySuccess={handleRazorpaySuccess}
@@ -1571,6 +1585,7 @@ const FeesPage = () => {
                 setPayLedgerIds={setPayLedgerIds}
                 onPaySelected={() => { setPayForm(freshPayForm()); setShowPayDialog(true); }}
                 onPayAdmission={() => setShowAdmissionPayDialog(true)}
+                onApplyDiscount={openDiscountFor}
                 onDownloadReceipt={openReceiptPreview}
                 onDownloadEntryReceipt={previewEntryReceipt}
                 onRazorpaySuccess={handleRazorpaySuccess}
@@ -2179,7 +2194,7 @@ const FeesPage = () => {
       </Dialog>
 
       {/* Concession Dialog */}
-      <Dialog open={showConcessionDialog} onOpenChange={(open) => { setShowConcessionDialog(open); if (!open) { setConcessionForm(emptyConcessionForm); setConcessionStudentSearch(''); } }}>
+      <Dialog open={showConcessionDialog} onOpenChange={(open) => { setShowConcessionDialog(open); if (!open) { setConcessionForm(emptyConcessionForm); setConcessionStudentSearch(''); setDiscountLocked(false); } }}>
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>Apply Fee Concession</DialogTitle>
@@ -2188,6 +2203,15 @@ const FeesPage = () => {
           <div className="py-3 space-y-3">
             <div>
               <Label className="text-xs font-bold uppercase tracking-wider">Student</Label>
+              {discountLocked ? (() => {
+                const st = students.find(x => x.student_id === concessionForm.student_id);
+                return (
+                  <div className="mt-1 h-9 px-3 flex items-center rounded-md border border-slate-200 bg-slate-50 text-sm font-medium text-slate-800" data-testid="concession-student-fixed">
+                    {st ? `${st.first_name} ${st.last_name} — ${st.class_name}${st.section ? ` (${st.section})` : ''}${st.admission_number ? ` · ${st.admission_number}` : ''}` : concessionForm.student_id}
+                  </div>
+                );
+              })() : (
+              <>
               <Input
                 className="mt-1 h-9 text-sm"
                 placeholder="Search by name or admission number"
@@ -2212,6 +2236,8 @@ const FeesPage = () => {
                     ))}
                 </SelectContent>
               </Select>
+              </>
+              )}
               {concessionTried && !concessionForm.student_id && <p className="text-[11px] text-red-600 mt-1">Select a student.</p>}
             </div>
             <div>
@@ -2481,7 +2507,7 @@ const FeeTypeDropdown = ({ label, entries, payLedgerIds, setPayLedgerIds }) => {
 
 const LedgerView = ({
   ledger, isAdmin, studentId, payLedgerIds, setPayLedgerIds,
-  onPaySelected, onPayAdmission, onDownloadReceipt, onDownloadEntryReceipt, onRazorpaySuccess, readOnly = false
+  onPaySelected, onPayAdmission, onApplyDiscount, onDownloadReceipt, onDownloadEntryReceipt, onRazorpaySuccess, readOnly = false
 }) => {
   const [expandedSections, setExpandedSections] = useState({ one_time: true, yearly: true, monthly: true });
   const { user: authUser } = useAuth();
@@ -2649,6 +2675,16 @@ const LedgerView = ({
             </span>
             <StatusBadge status={student.fee_status} />
           </div>
+
+          {canWaive && onApplyDiscount && (
+            <div className="mt-3">
+              <Button size="sm" variant="outline" className="text-xs h-8 border-slate-300"
+                onClick={() => onApplyDiscount(studentId)} data-testid="apply-discount-btn">
+                Apply Discount
+              </Button>
+              <span className="ml-2 text-[11px] text-slate-400">Takes a % off every unpaid fee of this student</span>
+            </div>
+          )}
 
           {/* ── Admin / Accountant: Collect Payment ───────────────────────── */}
           {isAdmin && !readOnly && (
