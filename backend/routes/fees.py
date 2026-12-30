@@ -2746,7 +2746,7 @@ def _render_receipt_pdf(receipt_data: dict, position: str = "top"):
     rows = receipt_data["rows"]
     # ── One portrait A4 sheet that can serve TWO students: each receipt is a row [Office Copy | Student Copy], printed on
     # the TOP half, the BOTTOM half, or both halves (the same receipt twice). A half-used sheet can be fed again for the
-    # next student. Every copy is a ~9.7 cm wide x 13.5 cm tall box. The text is scaled to the box width, and shrinks (never below
+    # next student. Every copy is a ~9.7 cm wide x 12 cm tall box. The text is scaled to the box width, and shrinks (never below
     # 0.75x) only for a long fee list; a list longer than that collapses into the "+ N more fee line(s)" row.
     buffer = io.BytesIO()
     page_w, page_h = A4
@@ -2756,8 +2756,11 @@ def _render_receipt_pdf(receipt_data: dict, position: str = "top"):
     # Printers cannot print to the very edge of the paper (about 4-5 mm is lost), so the outer borders need a clear side
     # margin of 16 pt (5.6 mm): each copy is then ~9.7 cm wide and 13.5 cm tall.
     margin, gutter, row_gap = 16, 12, 16
-    box_w, box_h = (page_w - 2 * margin - gutter) / 2, 13.5 * 72 / 2.54
-    top_margin = (page_h - 2 * box_h - row_gap) / 2
+    # The photo of a printed receipt showed the bottom border falling off the paper, so the copies are 12 cm tall and start
+    # 5 mm from the top edge (the least most printers can reach), which keeps the whole box, bottom border included, on a
+    # shorter sheet.
+    box_w, box_h = (page_w - 2 * margin - gutter) / 2, 12 * 72 / 2.54
+    top_margin = 14
     base_h = 252 + max(0, len(rows) - 1) * 13.5 + (12 if receipt_data["split_parts"] else 0)
     k = min(1.8, box_w / 274.5, box_h / base_h)
     if k < 0.75:
