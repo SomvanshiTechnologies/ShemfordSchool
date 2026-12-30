@@ -1953,15 +1953,6 @@ const FeesPage = () => {
             ) : (
               <>
                 <Button
-                  onClick={() => paySelected(false)}
-                  disabled={processingPayment}
-                  className="bg-slate-900 hover:bg-slate-800 text-white"
-                  data-testid="collect-btn"
-                >
-                  {processingPayment ? <Loader2 className="h-3 w-3 mr-2 animate-spin" /> : <CreditCard className="h-3 w-3 mr-2" />}
-                  Collect Payment
-                </Button>
-                <Button
                   onClick={() => paySelected(true)}
                   disabled={processingPayment}
                   className="bg-orange-500 hover:bg-orange-600 text-white"
@@ -2418,10 +2409,12 @@ const FeeTypeDropdown = ({ label, entries, payLedgerIds, setPayLedgerIds }) => {
 
   if (!entries.length) return null;
 
-  const selectedIds = entries.map(e => e.ledger_id);
-  const selectedCount = entries.filter(e => payLedgerIds.includes(e.ledger_id)).length;
+  const idsOf = (e) => e.ids || [e.ledger_id];            // a combined Tuition + E-Learning row carries both ids
+  const isOn = (e) => idsOf(e).every(id => payLedgerIds.includes(id));
+  const selectedIds = entries.flatMap(idsOf);
+  const selectedCount = entries.filter(isOn).length;
   const selectedTotal = entries
-    .filter(e => payLedgerIds.includes(e.ledger_id))
+    .filter(isOn)
     .reduce((s, e) => s + (e.remaining_balance > 0 ? e.remaining_balance : e.net_amount), 0);
   const allSelected = selectedCount === entries.length;
   const hasOverdue = entries.some(e => e.status === 'overdue');
@@ -2456,7 +2449,7 @@ const FeeTypeDropdown = ({ label, entries, payLedgerIds, setPayLedgerIds }) => {
           </label>
           <div className="max-h-56 overflow-y-auto">
           {entries.map(e => {
-            const isSel = payLedgerIds.includes(e.ledger_id);
+            const isSel = isOn(e);
             const entryLabel = (e.description || e.month || e.ledger_id).replace(' (seeded due)', '');
             const amount = e.remaining_balance > 0 ? e.remaining_balance : e.net_amount;
             return (
@@ -2464,7 +2457,7 @@ const FeeTypeDropdown = ({ label, entries, payLedgerIds, setPayLedgerIds }) => {
                 <input
                   type="checkbox"
                   checked={isSel}
-                  onChange={() => setPayLedgerIds(prev => isSel ? prev.filter(id => id !== e.ledger_id) : [...prev, e.ledger_id])}
+                  onChange={() => setPayLedgerIds(prev => isSel ? prev.filter(id => !idsOf(e).includes(id)) : [...new Set([...prev, ...idsOf(e)])])}
                   className="rounded cursor-pointer shrink-0"
                 />
                 <span className={`flex-1 text-xs font-medium truncate ${e.status === 'overdue' ? 'text-red-600' : 'text-slate-700'}`}>
@@ -2515,6 +2508,40 @@ const LedgerView = ({
   const toggleSection = (sec) => setExpandedSections(s => ({ ...s, [sec]: !s[sec] }));
 
   const { student, summary, ledger: grouped, payments } = ledger;
+
+  // DISPLAY ONLY: a month's tuition and e-learning fee are shown as ONE row. Each merged row keeps the ids
+  // of both ledger entries (`ids`), so selecting / collecting it still pays exactly those two entries.
+  const monthlyCombined = (() => {
+    const list = grouped.monthly || [];
+    const monthOf = (e) => String(e.month || e.due_date || '').slice(0, 7);
+    const out = []; const tuitionAt = {};
+    const remainingOf = (e) => (e.status === 'paid' ? 0 : (e.remaining_balance > 0 ? e.remaining_balance : e.net_amount));
+    list.forEach(e => {
+      const k = monthOf(e);
+      if (e.fee_component === 'e_learning' && k && tuitionAt[k] !== undefined && e.status !== 'waived') {
+        const t = out[tuitionAt[k]];
+        if (t.status === 'waived') { out.push({ ...e, ids: [e.ledger_id] }); return; }
+        const sum = (f) => (Number(t[f]) || 0) + (Number(e[f]) || 0);
+        const stats = [t.status, e.status];
+        const status = stats.includes('overdue') ? 'overdue'
+          : stats.every(x => x === 'paid') ? 'paid'
+          : stats.includes('partially_paid') || stats.includes('paid') ? 'partially_paid' : t.status;
+        out[tuitionAt[k]] = {
+          ...t, ids: [...t.ids, e.ledger_id], status,
+          description: (t.description || '').replace(/^Tuition/, 'Tuition + E-Learning'),
+          gross_amount: sum('gross_amount'), concession_amount: sum('concession_amount'),
+          late_fee_applied: sum('late_fee_applied'), fine_waived: sum('fine_waived'),
+          net_amount: sum('net_amount'), amount_paid: sum('amount_paid'),
+          remaining_balance: remainingOf(t) + remainingOf(e),
+        };
+        return;
+      }
+      if (e.fee_component === 'tuition' && k) tuitionAt[k] = out.length;
+      out.push({ ...e, ids: [e.ledger_id] });
+    });
+    return out;
+  })();
+  const view = { ...grouped, monthly: monthlyCombined };
 
   const allEntries = [
     ...(grouped.one_time || []),
@@ -2636,7 +2663,7 @@ const LedgerView = ({
                       </button>
                       <FeeTypeDropdown label="One-Time" entries={(grouped.one_time || []).filter(e => ['pending','overdue','partially_paid'].includes(e.status))} payLedgerIds={payLedgerIds} setPayLedgerIds={setPayLedgerIds} />
                       <FeeTypeDropdown label="Yearly"   entries={(grouped.yearly   || []).filter(e => ['pending','overdue','partially_paid'].includes(e.status))} payLedgerIds={payLedgerIds} setPayLedgerIds={setPayLedgerIds} />
-                      <FeeTypeDropdown label="Monthly"  entries={(grouped.monthly  || []).filter(e => ['pending','overdue','partially_paid'].includes(e.status))} payLedgerIds={payLedgerIds} setPayLedgerIds={setPayLedgerIds} />
+                      <FeeTypeDropdown label="Monthly"  entries={(view.monthly  || []).filter(e => ['pending','overdue','partially_paid'].includes(e.status))} payLedgerIds={payLedgerIds} setPayLedgerIds={setPayLedgerIds} />
                       {overdueEntries.length > 0 && (
                         <button onClick={selectOverdue} className="text-xs px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 font-medium transition border border-red-200">
                           Overdue only ({overdueEntries.length})
@@ -2687,7 +2714,7 @@ const LedgerView = ({
                     </button>
                     <FeeTypeDropdown label="One-Time" entries={(grouped.one_time || []).filter(e => ['pending','overdue','partially_paid'].includes(e.status))} payLedgerIds={payLedgerIds} setPayLedgerIds={setPayLedgerIds} />
                     <FeeTypeDropdown label="Yearly"   entries={(grouped.yearly   || []).filter(e => ['pending','overdue','partially_paid'].includes(e.status))} payLedgerIds={payLedgerIds} setPayLedgerIds={setPayLedgerIds} />
-                    <FeeTypeDropdown label="Monthly" entries={(grouped.monthly || []).filter(e => ['pending','overdue','partially_paid'].includes(e.status))} payLedgerIds={payLedgerIds} setPayLedgerIds={setPayLedgerIds} />
+                    <FeeTypeDropdown label="Monthly" entries={(view.monthly || []).filter(e => ['pending','overdue','partially_paid'].includes(e.status))} payLedgerIds={payLedgerIds} setPayLedgerIds={setPayLedgerIds} />
                     {payLedgerIds.length > 0 && (
                       <button onClick={clearAll} className="text-xs text-slate-400 underline ml-1">Clear</button>
                     )}
@@ -2717,7 +2744,8 @@ const LedgerView = ({
         { key: 'yearly', label: 'Yearly Fees', desc: 'Annual · Activity · Exam · Lab' },
         { key: 'monthly', label: 'Monthly Tuition', desc: '12 installments' },
       ].map(sec => {
-        const entries = grouped[sec.key] || [];
+        // Paid fees are listed in Payment History below; these tabs show only what is still due.
+        const entries = (view[sec.key] || []).filter(e => e.status !== 'paid');
         if (entries.length === 0) return null;
         const expanded = expandedSections[sec.key];
         // A partly paid entry counts only for what is still due (same rule as the totals above).
@@ -2746,7 +2774,7 @@ const LedgerView = ({
                 <TableHeader>
                   <TableRow className="bg-white border-b border-slate-100">
                     {canTick && (() => {
-                      const ids = entries.filter(isPayable).map(e => e.ledger_id);
+                      const ids = entries.filter(isPayable).flatMap(e => e.ids || [e.ledger_id]);
                       const all = ids.length > 0 && ids.every(id => payLedgerIds.includes(id));
                       return (
                         <TableHead className="w-8">
@@ -2777,8 +2805,8 @@ const LedgerView = ({
                       {canTick && (
                         <TableCell className="w-8">
                           {isPayable(entry) && (
-                            <input type="checkbox" checked={payLedgerIds.includes(entry.ledger_id)}
-                              onChange={() => toggleLedgerId(entry.ledger_id)} className="rounded cursor-pointer"
+                            <input type="checkbox" checked={(entry.ids || [entry.ledger_id]).every(id => payLedgerIds.includes(id))}
+                              onChange={() => toggleMany(entry.ids || [entry.ledger_id], !(entry.ids || [entry.ledger_id]).every(id => payLedgerIds.includes(id)))} className="rounded cursor-pointer"
                               aria-label={`Select ${(entry.description || '').replace(' (seeded due)', '')}`}
                               data-testid={`fee-check-${entry.ledger_id}`} />
                           )}
@@ -2829,14 +2857,14 @@ const LedgerView = ({
                         ) : entry.status === 'waived' ? (
                           <span className="text-xs text-slate-400">—</span>
                         ) : readOnly ? (
-                          <RazorpayCheckout studentId={studentId} ledgerIds={[entry.ledger_id]} onSuccess={onRazorpaySuccess} onCancel={() => {}} className="h-8 px-3 text-xs">
+                          <RazorpayCheckout studentId={studentId} ledgerIds={entry.ids || [entry.ledger_id]} onSuccess={onRazorpaySuccess} onCancel={() => {}} className="h-8 px-3 text-xs">
                             <CreditCard className="h-3 w-3 mr-1" />Pay Now
                           </RazorpayCheckout>
                         ) : (
                           <div className="flex items-center gap-1">
                             <Button size="sm"
                               className="h-7 px-2.5 text-xs bg-orange-500 hover:bg-orange-600 text-white"
-                              onClick={() => { setPayLedgerIds([entry.ledger_id]); onPaySelected && onPaySelected(); }}
+                              onClick={() => { setPayLedgerIds(entry.ids || [entry.ledger_id]); onPaySelected && onPaySelected(); }}
                             >
                               <CreditCard className="h-3 w-3 mr-1" />Collect
                             </Button>
@@ -2860,45 +2888,56 @@ const LedgerView = ({
         );
       })}
 
-      {/* Payment history */}
-      {payments && payments.length > 0 && (
-        <div className="border border-slate-200 rounded-2xl overflow-hidden">
-          <div className="px-4 py-3 bg-slate-50 font-bold text-sm text-slate-900">
-            Payment History
+      {/* Payment history — every fee that has been paid in full */}
+      {(() => {
+        const payById = Object.fromEntries((payments || []).map(p => [p.payment_id, p]));
+        const paidRows = ['one_time', 'yearly', 'monthly'].flatMap(k => view[k] || [])
+          .filter(e => e.status === 'paid')
+          .sort((x, y) => String(y.paid_date || '').localeCompare(String(x.paid_date || '')));
+        if (paidRows.length === 0) return null;
+        const dmy = (d) => (d ? (isoToDDMMYYYY(String(d).slice(0, 10)) || d) : '—');
+        return (
+          <div className="border border-slate-200 rounded-2xl overflow-hidden">
+            <div className="px-4 py-3 bg-slate-50 font-bold text-sm text-slate-900">
+              Payment History
+              <span className="ml-2 text-xs font-normal text-slate-500">{paidRows.length} paid</span>
+            </div>
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow className="bg-white border-b border-slate-100">
+                    {['Receipt No.', 'Description', 'Due Date', 'Paid Date', 'Amount', 'Payment Method', 'TXN ID', 'Receipt'].map(h => (
+                      <TableHead key={h} className="text-[10px] uppercase tracking-wider font-bold text-slate-500">{h}</TableHead>
+                    ))}
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {paidRows.map(e => {
+                    const pay = payById[e.payment_id] || {};
+                    return (
+                      <TableRow key={e.ledger_id} className="hover:bg-slate-50" data-testid={`paid-row-${e.ledger_id}`}>
+                        <TableCell className="text-xs font-mono font-semibold text-slate-900">{e.receipt_number || pay.receipt_number || '—'}</TableCell>
+                        <TableCell className="text-sm font-medium">{(e.description || '').replace(' (seeded due)', '')}</TableCell>
+                        <TableCell className="text-xs text-slate-500">{dmy(e.due_date)}</TableCell>
+                        <TableCell className="text-sm">{dmy(e.paid_date || pay.payment_date)}</TableCell>
+                        <TableCell className="font-bold text-green-700">{fmt(e.amount_paid || e.net_amount)}</TableCell>
+                        <TableCell className="text-sm">{pay.payment_method ? fmtPaymentMethod(pay.payment_method) : '—'}</TableCell>
+                        <TableCell className="text-xs text-slate-500">{pay.transaction_id || '—'}</TableCell>
+                        <TableCell>
+                          <Button variant="ghost" size="sm" className="h-7 px-2 text-xs"
+                            onClick={() => (onDownloadEntryReceipt ? onDownloadEntryReceipt(e, studentId) : onDownloadReceipt(e.payment_id, e.ledger_id))}>
+                            <Download className="h-3 w-3 mr-1" />PDF
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </div>
           </div>
-          <div className="overflow-x-auto">
-          <Table>
-            <TableHeader>
-              <TableRow className="bg-white border-b border-slate-100">
-                {['Receipt No.', 'Date', 'Amount', 'Method', 'Txn ID', 'Receipt'].map(h => (
-                  <TableHead key={h} className="text-[10px] uppercase tracking-wider font-bold text-slate-500">{h}</TableHead>
-                ))}
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {payments.map(p => (
-                <TableRow key={p.payment_id} className="hover:bg-slate-50">
-                  <TableCell className="text-xs font-mono font-semibold text-slate-900">{p.receipt_number}</TableCell>
-                  <TableCell className="text-sm">{isoToDDMMYYYY(p.payment_date) || p.payment_date}</TableCell>
-                  <TableCell className="font-bold text-green-700">{fmt(p.amount)}</TableCell>
-                  <TableCell className="text-sm">{fmtPaymentMethod(p.payment_method)}</TableCell>
-                  <TableCell className="text-xs text-slate-500">{p.transaction_id || '—'}</TableCell>
-                  <TableCell>
-                    <Button
-                      variant="ghost" size="sm" className="h-7 px-2 text-xs"
-                      onClick={() => onDownloadReceipt(p.payment_id)}
-                    >
-                      <Download className="h-3 w-3 mr-1" />
-                      PDF
-                    </Button>
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-          </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

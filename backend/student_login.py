@@ -22,8 +22,9 @@ async def ensure_student_login(student: dict) -> bool:
         return False
 
     email = (student.get("email") or "").strip().lower()
-    if not email or await db.users.find_one({"email": email}, {"_id": 0, "user_id": 1}):
-        email = f"{student['student_id'].lower()}@student.shemford.in"
+    real_email = bool(email) and not await db.users.find_one({"email": email}, {"_id": 0, "user_id": 1})
+    if not real_email:
+        email = f"{student['student_id'].lower()}@student.shemford.in"   # internal login address only
 
     account = UserBase(
         email=email,
@@ -37,8 +38,9 @@ async def ensure_student_login(student: dict) -> bool:
     await db.users.insert_one(doc)
     await db.students.update_one(
         {"student_id": student["student_id"]},
-        {"$set": {"user_id": account.user_id, "email": email}},
+        {"$set": {"user_id": account.user_id, **({"email": email} if real_email else {})}},
     )
     student["user_id"] = account.user_id
-    student["email"] = email
+    if real_email:
+        student["email"] = email
     return True

@@ -2333,12 +2333,14 @@ def _split_parts(split) -> list:
     return parts
 
 
-def _draw_receipt_copy(c, x, y, w, h, d, copy_label):
+def _draw_receipt_copy(c, x, y, w, h, d, copy_label, stretch=0.0):
     """Draw one receipt copy inside the box whose bottom-left corner is (x, y).
 
     Font sizes and vertical rhythm are taken from the school's reference
     receipt (measured off the supplied PDF), so a printed copy matches it:
     9pt payment line, 10pt school block, 7.5pt details, 6pt fee table.
+    `stretch` is spare box height that is shared out as extra gaps between the blocks, so a short
+    receipt fills the whole copy instead of leaving blank space at the bottom.
     `copy_label` is "Office Copy" or "Student Copy"; the caller does every
     database lookup, so both copies always render identical content.
     """
@@ -2355,6 +2357,7 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label):
     c.rect(x, y, w, h)
 
     top = y + h - 12
+    g1, g2, g3, g4, g5, g6 = (stretch * f for f in (.15, .12, .15, .18, .18, .22))
     c.setFillColor(colors.black)
 
     # ── Payment id + print date (reference: 9pt, baseline at the block top) ───
@@ -2373,7 +2376,7 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label):
     c.setFillColor(colors.black)
 
     # ── "Fee Receipt" / copy label band ───────────────────────────────────────
-    band_y = top - 88.0
+    band_y = top - 88.0 - g1
     c.setFillColor(colors.HexColor("#f1f1f1"))
     c.setStrokeColor(line_col)
     c.setLineWidth(0.5)
@@ -2390,7 +2393,7 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label):
         (f"Father Name: {d['father_name']}",   f"Session: {d['session']}"),
         (f"Class: {d['class_name']}",          f"Admission No: {d['admission_no']}"),
     )):
-        ly = top - 105.0 - i * 11.0
+        ly = top - 105.0 - g1 - g2 - i * 11.0
         c.drawString(ix, ly, left)
         c.drawRightString(rx, ly, right)
 
@@ -2399,7 +2402,7 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label):
     xs = [ix + f * iw for f in cols]
     headers = ["Fees Type", "Fees Code", "Amount", "Fine", "Discount", "Total"]
     row_h = 13.5
-    hdr_top = top - 148.0
+    hdr_top = top - 148.0 - g1 - g2 - g3
 
     def _clip(text, limit):
         text = str(text)
@@ -2465,7 +2468,7 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label):
         c.line(xe - 2, body_top, xe - 2, hdr_top + row_h)
 
     # ── Payment meta (left) and totals (right) ────────────────────────────────
-    meta_top = body_top - 17
+    meta_top = body_top - 17 - g4
     c.setFont(_PDF_FONT_REG, 7.5)
     c.drawString(ix, meta_top, f"Payment Date: {d['payment_date']}")
     c.setFont(_PDF_FONT_BOLD, 9)
@@ -2477,9 +2480,9 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label):
 
     # ── Words / mode / status ─────────────────────────────────────────────────
     c.setFont(_PDF_FONT_REG, 7.5)
-    c.drawCentredString(cx, meta_top - 30.0, f"In Words : {d['in_words']}")
-    c.drawString(ix, meta_top - 47.3, f"Payment Mode : {d['payment_mode']}")
-    c.drawRightString(rx, meta_top - 47.3, f"Status: {d['status']}")
+    c.drawCentredString(cx, meta_top - 30.0 - g5, f"In Words : {d['in_words']}")
+    c.drawString(ix, meta_top - 47.3 - g5 - g6, f"Payment Mode : {d['payment_mode']}")
+    c.drawRightString(rx, meta_top - 47.3 - g5 - g6, f"Status: {d['status']}")
     # Split payment: show what was paid by each mode, e.g. Cash Rs.1,000.00 + Online Rs.2,000.00 = Total Rs.3,000.00
     if d.get("split_parts"):
         line = " + ".join(f"{lbl} {_money(amt)}" for lbl, amt in d["split_parts"]) + f" = Total {_money(d['paid'])}"
@@ -2487,11 +2490,14 @@ def _draw_receipt_copy(c, x, y, w, h, d, copy_label):
         while size > 5.5 and c.stringWidth(line, _PDF_FONT_BOLD, size) > iw:
             size -= 0.25
         c.setFont(_PDF_FONT_BOLD, size)
-        c.drawString(ix, meta_top - 58.0, line)
+        c.drawString(ix, meta_top - 58.0 - g5 - g6, line)
 
 
 
 # ─── Receipt PDF ──────────────────────────────────────────────────────────────
+
+# Pre-printed receipt stock: 21 cm x 13.5 cm, perforated down the middle into two 10.5 cm x 13.5 cm copies.
+_RECEIPT_PAGE = (210 * 72 / 25.4, 135 * 72 / 25.4)
 
 @router.get("/fees/receipt/{payment_id}/pdf")
 async def download_receipt_pdf(payment_id: str, request: Request, ledger_id: Optional[str] = None):
@@ -2557,15 +2563,28 @@ async def download_receipt_pdf(payment_id: str, request: Request, ledger_id: Opt
         return (e.get("fee_component", "") or "").replace("_", " ").title()
 
     rows = []
+    _merge_at = {}   # (month, due date) -> index of that month's tuition row, so e-learning joins it
     for e in _receipt_display_order(entries):
-        rows.append({
+        row = {
             "fees_type": e.get("description", "") or "—",
             "fees_code": _fee_code(e),
             "amount":    e.get("gross_amount", 0),
             "fine":      e.get("late_fee_applied", 0),
             "discount":  e.get("concession_amount", 0),
             "total":     e.get("net_amount", 0),
-        })
+        }
+        # DISPLAY ONLY: a month's tuition and e-learning fee print as ONE line (amounts added together).
+        key = (str(e.get("month") or ""), str(e.get("due_date") or "")[:10])
+        comp = e.get("fee_component")
+        if comp == "tuition" and key[0]:
+            _merge_at[key] = len(rows)
+        elif comp == "e_learning" and key in _merge_at and key[0]:
+            t = rows[_merge_at[key]]
+            for f in ("amount", "fine", "discount", "total"):
+                t[f] = round(float(t[f] or 0) + float(row[f] or 0), 2)
+            t["fees_type"] = "Tuition + E-Learning Fee"
+            continue
+        rows.append(row)
     if not rows:   # defensive: never print an empty table
         rows = [{"fees_type": "Fee Payment", "fees_code": "—",
                  "amount": payment.get("amount", 0), "fine": 0,
@@ -2619,23 +2638,30 @@ async def download_receipt_pdf(payment_id: str, request: Request, ledger_id: Opt
         "status":       "Paid" if paid >= grand_total - 0.01 else "Partial",
     }
 
-    # ── One landscape A4 page: Office Copy on the left, Student Copy on the right, side by side ─────────
+    # ── One 21 x 13.5 cm sheet: Office Copy on the left, Student Copy on the right, side by side ─────────
     # Each copy is drawn at scale k: as large as the half-page allows (up to 1.8x the base text size), and
     # EVERY fee row is listed. k shrinks only for a long fee list and never below 1.0 (the base size).
     buffer = io.BytesIO()
-    page_w, page_h = landscape(A4)
-    c = _pdfcanvas.Canvas(buffer, pagesize=landscape(A4))
+    page_w, page_h = _RECEIPT_PAGE
+    c = _pdfcanvas.Canvas(buffer, pagesize=_RECEIPT_PAGE)
     c.setTitle(f"Fee Receipt {receipt_data['payment_id']}")
+    c.setViewerPreference("PrintScaling", "None")      # print at the true 21 x 13.5 cm, no fit-to-page scaling
 
-    margin, gutter, top_margin, bottom_margin = 18, 12, 22, 24
+    # Pre-printed stock: two 10.5 x 13.5 cm halves split by the perforation at 10.5 cm. Every receipt keeps the same
+    # 8 pt (~2.8 mm) white margin to the paper edge on all sides, and 8 pt each side of the centre cutting line, so no
+    # border touches the paper edge or the perforation.
+    margin, gutter, top_margin, bottom_margin = 8, 16, 8, 8
     copy_w = (page_w - 2 * margin - gutter) / 2
     avail_h = page_h - top_margin - bottom_margin
     base_h = 252 + max(0, len(rows) - 1) * 13.5 + (12 if receipt_data["split_parts"] else 0)
-    k = min(1.8, copy_w / 274.5, avail_h / base_h)
+    k = min(1.8, copy_w / 262.0, avail_h / base_h)
+    natural_h = base_h
     if k < 1.0:
         # An extremely long list (about 30+ fee rows): keep the base text size and let the surplus rows
         # collapse into the existing "+ N more fee line(s)" summary row.
-        k, base_h = 1.0, avail_h
+        k, base_h, natural_h = 1.0, avail_h, avail_h
+    else:
+        base_h = max(base_h, avail_h / k)      # short receipt: grow the box to the full sheet height
     base_w = copy_w / k
     copy_h = base_h * k
     copy_y = page_h - top_margin - copy_h
@@ -2644,26 +2670,15 @@ async def download_receipt_pdf(payment_id: str, request: Request, ledger_id: Opt
         c.saveState()
         c.translate(margin + idx * (copy_w + gutter), copy_y)
         c.scale(k, k)
-        _draw_receipt_copy(c, 0, 0, base_w, base_h, receipt_data, label)
+        _draw_receipt_copy(c, 0, 0, base_w, base_h, receipt_data, label, stretch=base_h - natural_h)
         c.restoreState()
 
-    # Dashed vertical cut line between the two copies
-    mid_x = margin + copy_w + gutter / 2
+    # Centre perforation line at 10.5 cm: a faint dashed guide, drawn over the shared edge of the two copies
     c.setStrokeColor(colors.HexColor("#999999"))
-    c.setLineWidth(0.6)
-    c.setDash(4, 3)
-    c.line(mid_x, copy_y - 8, mid_x, copy_y + copy_h + 8)
+    c.setLineWidth(0.5)
+    c.setDash(3, 3)
+    c.line(page_w / 2, 0, page_w / 2, page_h)
     c.setDash()
-    c.saveState()
-    c.translate(mid_x, copy_y + copy_h / 2)
-    c.rotate(90)
-    c.setFont(_PDF_FONT_REG, 6.5)
-    lw = c.stringWidth("CUT HERE", _PDF_FONT_REG, 6.5)
-    c.setFillColor(colors.white)
-    c.rect(-lw / 2 - 4, -3.2, lw + 8, 7.5, stroke=0, fill=1)
-    c.setFillColor(colors.HexColor("#999999"))
-    c.drawCentredString(0, -2, "CUT HERE")
-    c.restoreState()
     c.showPage()
     c.save()
     buffer.seek(0)

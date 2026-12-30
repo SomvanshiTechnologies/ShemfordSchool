@@ -621,8 +621,9 @@ async def reset_student_password(student_id: str, request: Request):
     # never share a login.
     if not user_account:
         email = (student.get("email") or "").strip().lower()
-        if not email or await db.users.find_one({"email": email}, {"_id": 0, "user_id": 1}):
-            email = f"{student_id.lower()}@student.shemford.in"
+        real_email = bool(email) and not await db.users.find_one({"email": email}, {"_id": 0, "user_id": 1})
+        if not real_email:
+            email = f"{student_id.lower()}@student.shemford.in"   # internal login address only
         student_user = UserBase(
             email=email,
             name=f"{student.get('first_name', '')} {student.get('last_name', '')}".strip(),
@@ -637,7 +638,7 @@ async def reset_student_password(student_id: str, request: Request):
             {"student_id": student_id},
             {"$set": {
                 "user_id": student_user.user_id,
-                "email": email,
+                **({"email": email} if real_email else {}),
             }}
         )
         return {"message": "Student account created and password set", "password": new_password, "email": email}

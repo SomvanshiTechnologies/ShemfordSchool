@@ -465,7 +465,7 @@ async def complete_onboarding(onboarding_id: str, request: Request):
         first_name=app["first_name"],
         last_name=app["last_name"],
         email=(app.get("email") or None),
-        phone=app.get("phone"),
+        phone=app.get("mother_phone") or app.get("phone"),     # student phone = mother's number
         date_of_birth=app.get("date_of_birth"),
         gender=app.get("gender", "male"),
         address=app.get("address"),
@@ -558,7 +558,7 @@ async def complete_onboarding(onboarding_id: str, request: Request):
             email=student_email,
             name=f"{app['first_name']} {app.get('last_name', '')}".strip(),
             role=UserRole.STUDENT,
-            phone=app.get("phone"),
+            phone=app.get("mother_phone") or app.get("phone"),
         )
         su_dict = student_user.model_dump()
         su_dict["password_hash"] = hash_password(student_temp_password)
@@ -568,7 +568,8 @@ async def complete_onboarding(onboarding_id: str, request: Request):
             {"student_id": student_obj.student_id},
             {"$set": {
                 "user_id": student_user.user_id,
-                "email": student_email,
+                # the generated login address stays inside the login account — the student adds their own email later
+                **({"email": student_email} if real_email else {}),
             }}
         )
         student_account = {
