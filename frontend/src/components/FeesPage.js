@@ -2590,7 +2590,7 @@ const LedgerView = ({
     if (revReason.trim().length < 3) { toast.error('Please give a reason'); return; }
     setReversing(true);
     try {
-      const res = await api.post(`/fees/payments/${revDialog.paymentId}/reverse`, { reason: revReason.trim() });
+      const res = await api.post(`/fees/payments/${revDialog.paymentId}/reverse`, { reason: revReason.trim(), ...(revDialog.ledgerId ? { ledger_ids: [revDialog.ledgerId] } : {}) });
       toast.success(res.data.message);
       setRevDialog(null);
       setRevReason('');
@@ -3087,13 +3087,13 @@ const LedgerView = ({
                             <Button variant="ghost" size="sm" className="h-7 px-2 text-xs text-red-600 hover:text-red-700"
                               title="Reverse this payment (admin only)" data-testid={`reverse-${e.ledger_id}`}
                               onClick={() => {
-                                const fees = ['one_time', 'yearly', 'monthly'].flatMap(k => view[k] || [])
-                                  .filter(x => x.status === 'paid' && x.payment_id === e.payment_id);
+                                // Only THIS fee is reversed, even when the receipt covered several fees.
+                                const share = Number((e.payment_allocations || []).find(a => a.payment_id === e.payment_id)?.amount ?? (e.amount_paid || e.net_amount) ?? 0);
                                 setRevReason('');
                                 setRevDialog({
-                                  paymentId: e.payment_id, receipt: e.receipt_number || pay.receipt_number || '',
-                                  fees: fees.map(x => ({ description: (x.description || '').replace(' (seeded due)', ''), amount: x.amount_paid || x.net_amount })),
-                                  total: pay.amount || fees.reduce((t, x) => t + Number(x.amount_paid || x.net_amount || 0), 0),
+                                  paymentId: e.payment_id, ledgerId: e.ledger_id, receipt: e.receipt_number || pay.receipt_number || '',
+                                  fees: [{ description: (e.description || '').replace(' (seeded due)', ''), amount: share }],
+                                  total: share,
                                 });
                               }}>
                               <Undo2 className="h-3 w-3 mr-1" />Reverse
@@ -3114,13 +3114,13 @@ const LedgerView = ({
       <Dialog open={!!revDialog} onOpenChange={(open) => { if (!open && !reversing) setRevDialog(null); }}>
         <DialogContent className="max-w-md max-h-[90vh] flex flex-col gap-3 overflow-hidden" data-testid="reverse-dialog">
           <DialogHeader>
-            <DialogTitle>Reverse this payment?</DialogTitle>
+            <DialogTitle>{revDialog?.ledgerId ? 'Reverse this fee?' : 'Reverse this payment?'}</DialogTitle>
             <DialogDescription>Receipt {revDialog?.receipt}</DialogDescription>
           </DialogHeader>
           {revDialog && (
             <div className="space-y-3 text-sm min-h-0 flex-1 overflow-y-auto pr-1">
               <div className="rounded-xl border border-slate-200 bg-slate-50 overflow-hidden">
-                <p className="px-3 pt-3 pb-1 text-xs font-bold uppercase tracking-wider text-slate-500">This payment covered ({revDialog.fees.length} fee{revDialog.fees.length === 1 ? '' : 's'})</p>
+                <p className="px-3 pt-3 pb-1 text-xs font-bold uppercase tracking-wider text-slate-500">{revDialog.ledgerId ? 'Fee being reversed' : `This payment covered (${revDialog.fees.length} fee${revDialog.fees.length === 1 ? '' : 's'})`}</p>
                 <div className="px-3 pb-2 space-y-0.5">
                   {revDialog.fees.map((f, i) => (
                     <div key={i} className="flex justify-between gap-3"><span className="min-w-0">{f.description}</span><span className="font-medium whitespace-nowrap">{fmt(f.amount)}</span></div>
@@ -3134,14 +3134,14 @@ const LedgerView = ({
                   placeholder="e.g. Collected from the wrong student" data-testid="reverse-reason" />
               </div>
               <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2 text-xs">
-                These fees will go back to <b>unpaid</b>. The system does <b>not refund any money</b> — if the student should get money back, give it to them yourself (for example in cash).
+                {revDialog?.ledgerId ? 'Only this fee' : 'These fees'} will go back to <b>unpaid</b>{revDialog?.ledgerId ? '; the other fees on the receipt stay paid' : ''}. The system does <b>not refund any money</b> — if the student should get money back, give it to them yourself (for example in cash).
               </p>
             </div>
           )}
           <DialogFooter className="gap-2 sm:gap-2 pt-1 shrink-0">
             <Button variant="outline" onClick={() => setRevDialog(null)} disabled={reversing}>Cancel</Button>
             <Button className="bg-red-600 hover:bg-red-700 text-white" onClick={submitReversal} disabled={reversing} data-testid="reverse-confirm">
-              {reversing ? <Loader2 className="h-3 w-3 mr-2 animate-spin" /> : <Undo2 className="h-3 w-3 mr-2" />}Reverse payment
+              {reversing ? <Loader2 className="h-3 w-3 mr-2 animate-spin" /> : <Undo2 className="h-3 w-3 mr-2" />}{revDialog?.ledgerId ? "Reverse this fee" : "Reverse payment"}
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -1815,7 +1815,7 @@ def _payment_shares(payment: dict, entries: list) -> dict:
         for a in e.get("payment_allocations") or []:
             if a.get("payment_id") == pid:
                 shares[e["ledger_id"]] = round(shares.get(e["ledger_id"], 0) + float(a.get("amount") or 0), 2)
-    total = round(float(payment.get("amount") or 0), 2)
+    total = round(float(payment.get("amount") or 0) - float(payment.get("reversed_amount") or 0), 2)
     if shares and abs(sum(shares.values()) - total) < 0.02:
         return shares
     if not shares and len(entries) == 1:
@@ -1828,9 +1828,11 @@ def _payment_shares(payment: dict, entries: list) -> dict:
 
 @router.post("/fees/payments/{payment_id}/reverse")
 async def reverse_payment(payment_id: str, request: Request):
-    """Undo a payment: its fees go back to unpaid, the receipt is marked reversed and the books get a matching negative
-    entry. ADMIN ONLY. The system refunds nothing - if money has to go back to the student, the school hands it over
-    itself (for example in cash)."""
+    """Undo a payment: its fees go back to unpaid, and the books get a matching negative entry. ADMIN ONLY. A payment
+    that covered several fees can be undone ONE FEE AT A TIME (send `ledger_ids`, the fees to take back); without
+    `ledger_ids` every fee still standing on it is reversed. The receipt is marked reversed once nothing is left on it.
+    The system refunds nothing - if money has to go back to the student, the school hands it over itself (for example
+    in cash)."""
     user = await require_roles(UserRole.ADMIN)(request)
     body = await request.json()
     reason = str(body.get("reason") or "").strip()
@@ -1849,6 +1851,20 @@ async def reverse_payment(payment_id: str, request: Request):
     if not entries:
         raise HTTPException(status_code=409, detail="The fees this payment covered no longer exist, so it cannot be reversed.")
     shares = _payment_shares(payment, entries)
+    standing = {k: v for k, v in shares.items() if v > 0}
+    wanted = body.get("ledger_ids") or ([body["ledger_id"]] if body.get("ledger_id") else None)
+    if wanted:
+        wanted = set(str(w) for w in wanted)
+        if not wanted <= set(payment.get("installment_ids") or []):
+            raise HTTPException(status_code=400, detail="One of those fees is not part of this payment.")
+        shares = {k: v for k, v in standing.items() if k in wanted}
+        if not shares:
+            raise HTTPException(status_code=409, detail="That fee has already been reversed.")
+    else:
+        shares = standing
+    reversing_all = set(shares) == set(standing)
+    reversed_total = round(sum(shares.values()), 2)
+    reversed_ids = list(shares)
 
     today_iso = datetime.now().strftime("%Y-%m-%d")
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -1874,8 +1890,8 @@ async def reverse_payment(payment_id: str, request: Request):
     reversal = {
         "payment_id": f"rev_{uuid.uuid4().hex[:12]}",
         "student_id": payment["student_id"],
-        "installment_ids": payment.get("installment_ids") or [],
-        "amount": -round(float(payment["amount"]), 2),
+        "installment_ids": reversed_ids,
+        "amount": -reversed_total,
         "payment_date": today_iso,
         "payment_method": payment.get("payment_method", "cash"),
         "transaction_id": None,
@@ -1887,9 +1903,19 @@ async def reverse_payment(payment_id: str, request: Request):
         "created_at": now_iso,
     }
     if payment.get("split_payments"):
-        reversal["split_payments"] = {k: -float(v) for k, v in payment["split_payments"].items()}
-    mark = {"$set": {"reversed": True, "reversed_at": now_iso, "reversed_by": user["user_id"], "reversal_reason": reason,
-                     "reversal_payment_id": reversal["payment_id"]}}
+        ratio = reversed_total / float(payment["amount"]) if float(payment["amount"]) else 1
+        reversal["split_payments"] = {k: -round(float(v) * ratio, 2) for k, v in payment["split_payments"].items()}
+    if reversing_all:
+        # nothing is left standing on this receipt: it is reversed
+        mark = {"$set": {"reversed": True, "reversed_at": now_iso, "reversed_by": user["user_id"], "reversal_reason": reason,
+                         "reversal_payment_id": reversal["payment_id"],
+                         "reversed_amount": round(float(payment.get("reversed_amount") or 0) + reversed_total, 2)},
+                "$addToSet": {"reversed_ledger_ids": {"$each": reversed_ids}}}
+    else:
+        # only some fees taken back: the receipt stays valid for the rest
+        mark = {"$set": {"reversed_amount": round(float(payment.get("reversed_amount") or 0) + reversed_total, 2),
+                         "last_part_reversal_at": now_iso, "last_part_reversal_reason": reason},
+                "$addToSet": {"reversed_ledger_ids": {"$each": reversed_ids}}}
 
     try:
         async with await mongo_client.start_session() as session:
@@ -1907,13 +1933,16 @@ async def reverse_payment(payment_id: str, request: Request):
 
     await refresh_overdue_for_student(payment["student_id"])
     await create_audit_log("fee_payment", payment_id, "reverse", {
-        "student_id": payment["student_id"], "amount": payment["amount"], "receipt": payment.get("receipt_number"),
+        "student_id": payment["student_id"], "amount": reversed_total, "receipt": payment.get("receipt_number"),
         "method": payment.get("payment_method"), "reason": reason, "fees_restored": len(ledger_ops),
+        "ledger_ids": reversed_ids, "whole_payment": reversing_all,
     }, user)
     return {
-        "message": f"Payment {payment.get('receipt_number')} of Rs.{float(payment['amount']):,.2f} reversed. "
+        "message": f"Rs.{reversed_total:,.2f} of receipt {payment.get('receipt_number')} reversed"
+                   f"{'' if reversing_all else ' (the rest of the receipt stays paid)'}. "
                    f"{len(ledger_ops)} fee(s) are unpaid again. No money is refunded by the system.",
-        "fees_restored": len(ledger_ops), "amount": payment["amount"], "reversal_payment_id": reversal["payment_id"],
+        "fees_restored": len(ledger_ops), "amount": reversed_total, "reversal_payment_id": reversal["payment_id"],
+        "whole_payment": reversing_all,
     }
 
 
@@ -3090,7 +3119,7 @@ async def download_receipt_pdf(payment_id: str, request: Request, ledger_id: Opt
         "in_words":     _amount_in_words(paid),
         "payment_mode": _payment_mode_label(payment.get("payment_method")),
         "split_parts":  _split_parts(payment.get("split_payments")),
-        "status":       "REVERSED" if payment.get("reversed") else ("Paid" if paid >= grand_total - 0.01 else "Partial"),
+        "status":       "REVERSED" if payment.get("reversed") else ("PART-REVERSED" if payment.get("reversed_ledger_ids") else ("Paid" if paid >= grand_total - 0.01 else "Partial")),
     }
 
     return _render_receipt_pdf(receipt_data, _sheet_position(position))
