@@ -148,6 +148,15 @@ const StudentsPage = () => {
   const [onbLoading, setOnbLoading] = useState(false);
   const [onbErrors, setOnbErrors] = useState({});
   const [onbSkipDocs, setOnbSkipDocs] = useState(false);
+  // Optional discount given at admission (admin only): a % off every unpaid fee of the new student
+  const [onbDiscount, setOnbDiscount] = useState({ category_id: '', percent: '', reason: '' });
+  const [onbDiscountCategories, setOnbDiscountCategories] = useState([]);
+  const onbDiscPct = isAdmin ? Math.min(100, Math.max(0, parseFloat(onbDiscount.percent) || 0)) : 0;
+  useEffect(() => {
+    if (!isAdmin || onbStep !== 4) return;
+    api.get('/fees/discount-categories').then(r => setOnbDiscountCategories(Array.isArray(r.data) ? r.data : [])).catch(() => setOnbDiscountCategories([]));
+  }, [isAdmin, onbStep]);
+  const onbAdmissionDue = (fee) => Math.round(((fee || 0) * (1 - onbDiscPct / 100)) * 100) / 100;
   const [onbPayment, setOnbPayment] = useState({ method: 'cash', transaction_id: '', remarks: '', split_cash: '', split_online: '', partial_amount: '' });
   const [onbPaymentLoading, setOnbPaymentLoading] = useState(false);
   // Payment methods come from the DB (admin-configurable); the static list is the
@@ -245,6 +254,7 @@ const StudentsPage = () => {
   // ===== ONBOARDING WIZARD =====
   const resetOnboarding = () => {
     setOnbStep(1);
+    setOnbDiscount({ category_id: '', percent: '', reason: '' });
     setOnbId(null);
     setOnbData({
       first_name: '', last_name: '', email: '', phone: '',
@@ -398,7 +408,16 @@ const StudentsPage = () => {
     setOnbLoading(true);
     try {
       // 1. Complete the onboarding → creates student + ledger entries
-      const res = await api.post(`/onboarding/${onbId}/complete`, { admin_override: onbSkipDocs });
+      if (onbDiscPct > 0 && !onbDiscount.category_id) {
+        toast.error('Choose a discount category');
+        setOnbLoading(false);
+        onbInFlight.current = false;
+        return;
+      }
+      const res = await api.post(`/onboarding/${onbId}/complete`, {
+        admin_override: onbSkipDocs,
+        ...(onbDiscPct > 0 ? { discount: { category_id: onbDiscount.category_id, percent: onbDiscPct, reason: onbDiscount.reason } } : {}),
+      });
       const admissionResult = res.data;
 
       // 2. Record the admission fee payment immediately (if fee breakdown exists)
@@ -407,7 +426,7 @@ const StudentsPage = () => {
       if (admissionResult.admission_time_fee > 0 || onbFeeData?.fee_breakdown?.length > 0) {
         setOnbPaymentLoading(true);
         try {
-          const totalDue = onbFeeData?.admission_time_fee || 0;
+          const totalDue = onbAdmissionDue(onbFeeData?.admission_time_fee);
           const payPayload = {
             student_id: admissionResult.student_id,
             payment_method: onbPayment.method,
@@ -1653,7 +1672,10 @@ const StudentsPage = () => {
                       <tr className="bg-slate-50 font-bold">
                         <td className="px-3 py-2" colSpan={3}>Total Due at Admission</td>
                         <td className="px-3 py-2 text-right text-slate-900 text-lg">
-                          Rs.{(onbFeeData.admission_time_fee||0).toLocaleString()}
+                          Rs.{onbAdmissionDue(onbFeeData.admission_time_fee).toLocaleString()}
+                          {onbDiscPct > 0 && (
+                            <span className="block text-[10px] font-normal text-green-700">after {onbDiscPct}% discount (was Rs.{(onbFeeData.admission_time_fee||0).toLocaleString()})</span>
+                          )}
                         </td>
                       </tr>
                     </tbody>
@@ -1672,12 +1694,43 @@ const StudentsPage = () => {
                 </div>
               )}
 
+              {/* Optional admission discount — admin only */}
+              {isAdmin && onbFeeData.fee_breakdown?.length > 0 && (
+                <div className="border border-slate-200 rounded-2xl p-4 space-y-3" data-testid="onb-discount">
+                  <p className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                    Discount <span className="font-normal normal-case text-slate-400">(optional — takes a % off all this student's fees)</span>
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <Label className="text-xs font-bold uppercase tracking-wider">Category</Label>
+                      <Select value={onbDiscount.category_id} onValueChange={v => setOnbDiscount(d => ({ ...d, category_id: v }))}>
+                        <SelectTrigger className="mt-1 h-9" data-testid="onb-discount-category"><SelectValue placeholder="Choose a category" /></SelectTrigger>
+                        <SelectContent>
+                          {onbDiscountCategories.map(c => <SelectItem key={c.category_id} value={c.category_id}>{c.name}</SelectItem>)}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div>
+                      <Label className="text-xs font-bold uppercase tracking-wider">Discount %</Label>
+                      <Input type="number" min="0" max="100" className="mt-1 h-9 text-sm" placeholder="0"
+                        value={onbDiscount.percent} onChange={e => setOnbDiscount(d => ({ ...d, percent: e.target.value }))}
+                        data-testid="onb-discount-percent" />
+                    </div>
+                    <div>
+                      <Label className="text-xs font-bold uppercase tracking-wider">Reason</Label>
+                      <Input className="mt-1 h-9 text-sm" placeholder="e.g. Scholarship, Staff ward"
+                        value={onbDiscount.reason} onChange={e => setOnbDiscount(d => ({ ...d, reason: e.target.value }))} />
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Payment collection — required before admission completes */}
               {onbFeeData.fee_breakdown?.length > 0 && (
                 <div className="border border-slate-200 rounded-2xl overflow-hidden">
                   <div className="px-3 py-2 bg-slate-900 text-white text-xs font-bold uppercase tracking-wider flex items-center gap-2">
                     <CreditCard className="h-3.5 w-3.5" />
-                    Collect Admission Payment — Rs.{(onbFeeData.admission_time_fee||0).toLocaleString()}
+                    Collect Admission Payment — Rs.{onbAdmissionDue(onbFeeData.admission_time_fee).toLocaleString()}
                   </div>
                   <div className="p-4 space-y-3">
                     {/* Amount to collect — leave blank for full; enter less to record a partial payment */}
@@ -1687,17 +1740,17 @@ const StudentsPage = () => {
                       </Label>
                       <Input
                         type="number" min="0" step="0.01"
-                        max={onbFeeData.admission_time_fee || undefined}
+                        max={onbAdmissionDue(onbFeeData.admission_time_fee) || undefined}
                         readOnly={onbPayment.method === 'split'}
                         className={`mt-1 h-9 text-sm ${onbPayment.method === 'split' ? 'bg-slate-50 text-slate-500 cursor-not-allowed' : ''}`}
-                        placeholder={`Full: Rs.${(onbFeeData.admission_time_fee||0).toLocaleString()}`}
+                        placeholder={`Full: Rs.${onbAdmissionDue(onbFeeData.admission_time_fee).toLocaleString()}`}
                         value={onbPayment.method === 'split'
                           ? (((parseFloat(onbPayment.split_cash) || 0) + (parseFloat(onbPayment.split_online) || 0)) || '')
                           : onbPayment.partial_amount}
                         onChange={e => setOnbPayment(p => ({ ...p, partial_amount: e.target.value }))}
                       />
                       <p className="text-[10px] text-slate-400 mt-1">
-                        Total due at admission: Rs.{(onbFeeData.admission_time_fee||0).toLocaleString()}. Enter a smaller amount for a partial payment — the balance stays due.
+                        Total due at admission: Rs.{onbAdmissionDue(onbFeeData.admission_time_fee).toLocaleString()}. Enter a smaller amount for a partial payment — the balance stays due.
                       </p>
                     </div>
                     <div>

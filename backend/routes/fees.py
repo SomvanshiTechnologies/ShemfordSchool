@@ -1995,6 +1995,13 @@ async def apply_concession(request: Request):
     if not student:
         raise HTTPException(status_code=404, detail="Student not found")
 
+    updated = await apply_concession_to_student(student_id, concession_percent, reason, category, user, components)
+    return {"message": f"{concession_percent}% concession applied to {updated} entries", "entries_updated": updated}
+
+
+async def apply_concession_to_student(student_id, concession_percent, reason, category, user, components=None) -> int:
+    """Take `concession_percent` off every unpaid fee of the student (shared by the Apply Discount form and the
+    new-admission flow). The caller has already checked the role and the category. Returns the entries changed."""
     q = {"student_id": student_id, "status": {"$in": ["pending", "overdue"]}}
     if components:
         q["fee_component"] = {"$in": components}
@@ -2040,7 +2047,7 @@ async def apply_concession(request: Request):
         "percent": concession_percent, "reason": reason, "entries": updated,
         "category": category["name"], "category_id": category["category_id"],
     }, user)
-    return {"message": f"{concession_percent}% concession applied to {updated} entries", "entries_updated": updated}
+    return updated
 
 
 _DEFAULT_DISCOUNT_CATEGORIES = [

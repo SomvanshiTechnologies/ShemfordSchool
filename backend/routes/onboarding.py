@@ -26,7 +26,7 @@ from models import (
     REQUIRED_DOCUMENTS, CLASSES_WITH_STREAMS
 )
 from auth_utils import hash_password, student_default_password, require_roles, generate_admission_number, create_audit_log, request_session
-from routes.fees import get_fee_config, create_admission_ledger, build_admission_fee_breakdown, current_academic_year, active_session, ensure_session_writable
+from routes.fees import apply_concession_to_student, _require_active_category, get_fee_config, create_admission_ledger, build_admission_fee_breakdown, current_academic_year, active_session, ensure_session_writable
 from routes.students import get_next_roll_number
 
 router = APIRouter()
@@ -408,6 +408,19 @@ async def complete_onboarding(onboarding_id: str, request: Request):
     body = await request.json()
     admin_override = body.get("admin_override", False)
 
+    # Optional discount given at admission ({"category_id", "percent", "reason"}). Admin-only, like the Apply Discount
+    # form, and checked BEFORE anything is created so a bad value never leaves a half-admitted student.
+    discount = body.get("discount") or None
+    discount_category = None
+    if discount and float(discount.get("percent") or 0) > 0:
+        if user["role"] != UserRole.ADMIN:
+            raise HTTPException(status_code=403, detail="Discounts can only be given by an admin.")
+        if not (0 < float(discount["percent"]) <= 100):
+            raise HTTPException(status_code=400, detail="Discount must be between 0 and 100%")
+        discount_category = await _require_active_category(discount.get("category_id"))
+    else:
+        discount = None
+
     app = await db.onboarding.find_one({"onboarding_id": onboarding_id}, {"_id": 0})
     if not app:
         raise HTTPException(status_code=404, detail="Application not found")
@@ -499,6 +512,11 @@ async def complete_onboarding(onboarding_id: str, request: Request):
         ledger_count = await create_admission_ledger(
             student_dict, cfg, academic_year, admission_month
         )
+    discount_entries = 0
+    if discount:
+        discount_entries = await apply_concession_to_student(
+            student_obj.student_id, float(discount["percent"]),
+            (discount.get("reason") or "").strip() or "Admission discount", discount_category, user)
 
     # Create / link parent user account
     parent_account = None
@@ -603,6 +621,8 @@ async def complete_onboarding(onboarding_id: str, request: Request):
         "stream": app.get("stream"),
         "academic_year": academic_year,
         "ledger_entries": ledger_count,
+        **({"discount_percent": float(discount["percent"]), "discount_category": discount_category["name"],
+            "discount_entries": discount_entries} if discount else {}),
     }, user)
 
     return {
