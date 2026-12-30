@@ -26,7 +26,7 @@ from models import (
     UserRole, UserBase, StudentBase, OnboardingApplication, StudentDocument,
     REQUIRED_DOCUMENTS, CLASSES_WITH_STREAMS
 )
-from auth_utils import hash_password, student_default_password, require_roles, generate_admission_number, create_audit_log, request_session
+from auth_utils import hash_password, student_default_password, require_roles, generate_admission_number, create_audit_log, request_session, can_give_discount
 from routes.fees import apply_concession_to_student, _require_active_category, get_fee_config, create_admission_ledger, build_admission_fee_breakdown, current_academic_year, active_session, ensure_session_writable
 from routes.students import get_next_roll_number
 
@@ -53,9 +53,9 @@ async def start_onboarding(request: Request):
             detail="Invalid request format. Please check the submitted data."
         )
 
-    # The sibling flag triggers an automatic sibling discount, so only an admin may set it.
-    if user["role"] == UserRole.ACCOUNTANT and (body.get("is_sibling") or body.get("sibling_student_id")):
-        raise HTTPException(status_code=403, detail="Sibling discount can only be applied by an admin.")
+    # The sibling flag triggers an automatic sibling discount: admin, or an accountant with the discount switch on.
+    if user["role"] == UserRole.ACCOUNTANT and not can_give_discount(user) and (body.get("is_sibling") or body.get("sibling_student_id")):
+        raise HTTPException(status_code=403, detail="Giving discounts is switched off for your account. Ask an admin to enable it.")
 
     # Normalize optional email fields: an empty string fails EmailStr validation
     # (which would surface as an uncaught 500), so treat "" / whitespace as None.
@@ -444,8 +444,8 @@ async def complete_onboarding(onboarding_id: str, request: Request):
     discount = body.get("discount") or None
     discount_category = None
     if discount and float(discount.get("amount") or 0) > 0:
-        if user["role"] != UserRole.ADMIN:
-            raise HTTPException(status_code=403, detail="Discounts can only be given by an admin.")
+        if not can_give_discount(user):
+            raise HTTPException(status_code=403, detail="Giving discounts is switched off for your account. Ask an admin to enable it.")
         discount["amount"] = round(float(discount["amount"]), 2)
         discount_category = await _require_active_category(discount.get("category_id"))
     else:

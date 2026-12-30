@@ -216,6 +216,20 @@ async def get_current_user(request: Request) -> dict:
 
 # ─── Role-based access control ────────────────────────────────────────────────
 
+def can_give_discount(user: dict) -> bool:
+    """Admins always may give a discount. An accountant may only when an admin has switched that on for the account."""
+    role = user.get("role")
+    return role == UserRole.ADMIN or (role == UserRole.ACCOUNTANT and bool(user.get("can_apply_discount")))
+
+
+async def require_discount_access(request: Request) -> dict:
+    """Dependency for anything that gives a discount: the caller must be an admin, or an accountant with the switch on."""
+    user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
+    if not can_give_discount(user):
+        raise HTTPException(status_code=403, detail="Giving discounts is switched off for your account. Ask an admin to enable it.")
+    return user
+
+
 def require_roles(*roles):
     """
     FastAPI dependency that validates the caller has one of the specified roles.

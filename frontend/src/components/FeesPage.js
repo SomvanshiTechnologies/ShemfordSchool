@@ -118,6 +118,7 @@ const FeesPage = () => {
   const isAdmin = user?.role === 'admin' || user?.role === 'accountant';
   // Accountants: payments are always recorded with today's date, and they cannot set discounts.
   const isAccountantOnly = user?.role === 'accountant';
+  const noDiscountAccess = isAccountantOnly && !user?.can_apply_discount;     // an admin controls this per accountant account
 
   const [activeTab, setActiveTab] = useState(
     searchParams.get('tab') || (isParent || isStudent ? 'my-fees' : 'collect')
@@ -1737,8 +1738,8 @@ const FeesPage = () => {
                 base={configForm.admission_fee}
                 amount={configForm.sibling_admission_discount_amount}
                 onAmountChange={(v) => setConfigForm(f => ({ ...f, sibling_admission_discount_amount: v }))}
-                disabled={isAccountantOnly}
-                title={isAccountantOnly ? 'Only an admin can set discounts' : undefined}
+                disabled={noDiscountAccess}
+                title={noDiscountAccess ? 'Ask an admin to allow you to give discounts' : undefined}
                 testId="sibling-admission"
               />
               <SiblingDiscountField
@@ -1747,8 +1748,8 @@ const FeesPage = () => {
                 base={configForm.monthly_tuition}
                 amount={configForm.sibling_tuition_discount_amount}
                 onAmountChange={(v) => setConfigForm(f => ({ ...f, sibling_tuition_discount_amount: v }))}
-                disabled={isAccountantOnly}
-                title={isAccountantOnly ? 'Only an admin can set discounts' : undefined}
+                disabled={noDiscountAccess}
+                title={noDiscountAccess ? 'Ask an admin to allow you to give discounts' : undefined}
                 testId="sibling-tuition"
               />
             </div>
@@ -2495,7 +2496,7 @@ const LedgerView = ({
   const [expandedSections, setExpandedSections] = useState({ one_time: true, yearly: true, monthly: true });
   const { user: authUser } = useAuth();
   const canWaive = authUser?.role === 'admin' && !readOnly;                                        // waive a late fee: admin only
-  const canDiscount = authUser?.role === 'admin' && !readOnly;                                         // give a discount: admin only
+  const canDiscount = (authUser?.role === 'admin' || (authUser?.role === 'accountant' && authUser?.can_apply_discount)) && !readOnly;   // admin, or an accountant an admin has allowed
   const [waiveEntry, setWaiveEntry] = useState(null);
   const [waiveAmount, setWaiveAmount] = useState('');
   const [waiveReason, setWaiveReason] = useState('');

@@ -24,7 +24,7 @@ from models import UserRole, UserBase, StudentBase, StudentCreate, CLASSES_WITH_
 from auth_utils import (
     get_current_user, require_roles, generate_admission_number, create_audit_log,
     hash_password, student_default_password, get_teacher_assigned_classes, request_session, ensure_active_session,
-    enforce_session_scope,
+    enforce_session_scope, can_give_discount,
 )
 
 router = APIRouter()
@@ -461,11 +461,14 @@ async def update_student(student_id: str, request: Request):
     if not changes:
         return old_student
 
-    # Accountants may edit student details, but not anything that grants a discount (the sibling flag
-    # drives the sibling discount) or controls access/status. Unchanged echoed values are ignored.
+    # Accountants may edit student details, but not anything that controls access/status; the sibling flag (which
+    # triggers a discount) is theirs only while an admin has switched discounts on for the account.
+    # Unchanged echoed values are ignored.
     if user["role"] == UserRole.ACCOUNTANT:
-        admin_only = {"is_sibling", "sibling_student_id", "is_active", "fee_status", "app_locked",
+        admin_only = {"is_active", "fee_status", "app_locked",
                       "web_login_enabled", "user_id", "parent_id", "role"}
+        if not can_give_discount(user):
+            admin_only |= {"is_sibling", "sibling_student_id"}
         blocked = sorted(admin_only & set(changes))
         if blocked:
             raise HTTPException(status_code=403,

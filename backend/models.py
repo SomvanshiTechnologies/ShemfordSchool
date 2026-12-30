@@ -117,6 +117,8 @@ class UserResponse(BaseModel):
     is_active: bool
     last_login: Optional[datetime] = None
     created_at: datetime
+    # Admin-controlled switch: may this ACCOUNTANT account give discounts? (admins always can; off by default)
+    can_apply_discount: bool = False
 
 
 class AccountDeletionRequest(BaseModel):

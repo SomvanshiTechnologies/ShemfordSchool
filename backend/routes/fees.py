@@ -80,7 +80,7 @@ from models import (
     UserRole, FeeComponentConfig, StudentLedgerEntry, FeePayment,
     FeeComponentType, FEE_COMPONENT_FREQUENCY
 )
-from auth_utils import get_current_user, require_roles, create_audit_log, request_session, enforce_session_scope
+from auth_utils import get_current_user, require_roles, create_audit_log, request_session, enforce_session_scope, require_discount_access, can_give_discount
 from fine_engine import accrue_fines, now_iso
 
 router = APIRouter()
@@ -716,9 +716,9 @@ async def create_fee_component_config(request: Request):
     user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
     body = await request.json()
 
-    if user["role"] == UserRole.ACCOUNTANT and any(float(body.get(k) or 0) for k in (
+    if user["role"] == UserRole.ACCOUNTANT and not can_give_discount(user) and any(float(body.get(k) or 0) for k in (
             "sibling_admission_discount_amount", "sibling_tuition_discount_amount")):
-        raise HTTPException(status_code=403, detail="Discounts can only be configured by an admin.")
+        raise HTTPException(status_code=403, detail="Giving discounts is switched off for your account. Ask an admin to enable it.")
 
     if user["role"] == UserRole.ACCOUNTANT and float(body.get("late_fee") or 0) > 0:
         raise HTTPException(status_code=403, detail="The daily fine can only be configured by an admin.")
@@ -803,10 +803,10 @@ async def update_fee_component_config(config_id: str, request: Request):
 
     validate_fee_amounts(body)  # #13
 
-    if user["role"] == UserRole.ACCOUNTANT and any(
+    if user["role"] == UserRole.ACCOUNTANT and not can_give_discount(user) and any(
             k in body and float(body.get(k) or 0) != float(cfg.get(k) or 0)
             for k in ("sibling_admission_discount_amount", "sibling_tuition_discount_amount")):
-        raise HTTPException(status_code=403, detail="Discounts can only be configured by an admin.")
+        raise HTTPException(status_code=403, detail="Giving discounts is switched off for your account. Ask an admin to enable it.")
 
     if user["role"] == UserRole.ACCOUNTANT and "late_fee" in body and float(body.get("late_fee") or 0) != float(cfg.get("late_fee") or 0):
         raise HTTPException(status_code=403, detail="The daily fine can only be configured by an admin.")
@@ -1966,8 +1966,8 @@ async def refresh_all_overdue(request: Request):
 
 @router.post("/fees/concession")
 async def apply_concession(request: Request):
-    # Discounts/concessions are an admin-only decision: the Accountant role may not grant them.
-    user = await require_roles(UserRole.ADMIN)(request)
+    # An admin, or an accountant whose "give discounts" switch an admin has turned on (the audit trail records who did).
+    user = await require_discount_access(request)
     body = await request.json()
 
     student_id = body.get("student_id")

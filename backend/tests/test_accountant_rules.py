@@ -2,7 +2,8 @@
 
 Accountant may: view/edit student details, run admissions, run upgradations, collect fees.
 Accountant may also: back-date a fee payment and change an admission number.
-Accountant may NOT: grant any discount (concession, sibling flag, sibling discount amounts) - those stay with the admin.
+Discounts (concession, sibling flag, sibling discount amounts) only when an admin has switched "can give discounts" on for that
+account (off by default). Accountant may NOT: set the daily fine, or change a student's access/status fields.
 Admins keep every ability.
 
 The handlers are called directly with a stand-in for require_roles that enforces the same role list the real
@@ -34,9 +35,11 @@ class FakeRequest:
         return self._body
 
 
-def as_role(monkeypatch, module, role):
-    """Make require_roles / get_current_user in `module` behave as a logged-in user with `role`."""
-    user = {"user_id": f"u_{role}", "role": role, "email": f"{role}@test.local", "name": role}
+def as_role(monkeypatch, module, role, discount=False):
+    """Make require_roles / get_current_user in `module` behave as a logged-in user with `role`.
+    `discount` is the admin-controlled "can give discounts" switch of an accountant account."""
+    user = {"user_id": f"u_{role}", "role": role, "email": f"{role}@test.local", "name": role,
+            "can_apply_discount": discount}
 
     def factory(*allowed):
         async def dep(request):
@@ -49,6 +52,13 @@ def as_role(monkeypatch, module, role):
         return user
 
     monkeypatch.setattr(module, "require_roles", factory)
+    if hasattr(module, "require_discount_access"):
+        async def discount_dep(request):
+            u = await factory(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
+            if not module.can_give_discount(u):
+                raise HTTPException(status_code=403, detail="Giving discounts is switched off for your account.")
+            return u
+        monkeypatch.setattr(module, "require_discount_access", discount_dep)
     if hasattr(module, "get_current_user"):
         monkeypatch.setattr(module, "get_current_user", current)
 
@@ -93,8 +103,14 @@ def test_accountant_has_the_permissions_they_need(handler):
     assert "ACCOUNTANT" in role_args(handler) and "ADMIN" in role_args(handler)
 
 
-def test_accountant_cannot_apply_concessions():
-    assert role_args(fees.apply_concession) == {"ADMIN"}
+def test_discount_dependency_is_admin_or_accountant_with_the_switch_on():
+    import auth_utils
+    on = {"role": "accountant", "can_apply_discount": True}
+    off = {"role": "accountant", "can_apply_discount": False}
+    assert auth_utils.can_give_discount({"role": "admin"})
+    assert auth_utils.can_give_discount(on) and not auth_utils.can_give_discount(off)
+    assert not auth_utils.can_give_discount({"role": "accountant"})                # no switch stored = off
+    assert not auth_utils.can_give_discount({"role": "teacher", "can_apply_discount": True})
 
 
 def test_upgradation_approval_stays_with_admin():
@@ -105,31 +121,42 @@ def test_upgradation_approval_stays_with_admin():
 # ───────────────────────────────── no discounts ─────────────────────────────────
 
 @pytest.mark.anyio
-async def test_concession_refused_for_accountant_but_reaches_logic_for_admin(monkeypatch):
+async def test_concession_needs_admin_or_an_accountant_with_the_discount_switch_on(monkeypatch):
     monkeypatch.setattr(fees, "db", _Db(student=None))
     body = {"student_id": "stu_1", "concession_amount": 100}
-    as_role(monkeypatch, fees, UserRole.ACCOUNTANT)
+    as_role(monkeypatch, fees, UserRole.ACCOUNTANT, discount=False)
     with pytest.raises(HTTPException) as e:
         await fees.apply_concession(FakeRequest(body))
     assert e.value.status_code == 403
-    as_role(monkeypatch, fees, UserRole.ADMIN)
-    with pytest.raises(HTTPException) as e:
-        await fees.apply_concession(FakeRequest(body))
-    # got past the role check: a concession also needs a discount category, so the admin is asked for one
-    assert e.value.status_code == 400 and "category" in e.value.detail.lower()
-
-
-@pytest.mark.anyio
-async def test_accountant_cannot_set_sibling_discount_amounts_in_fee_config(monkeypatch):
-    as_role(monkeypatch, fees, UserRole.ACCOUNTANT)
-    for field in ("sibling_admission_discount_amount", "sibling_tuition_discount_amount"):
+    for role, switch in ((UserRole.ACCOUNTANT, True), (UserRole.ADMIN, False)):
+        as_role(monkeypatch, fees, role, discount=switch)
         with pytest.raises(HTTPException) as e:
-            await fees.create_fee_component_config(FakeRequest({"class_name": "5th", field: 500}))
-        assert e.value.status_code == 403 and "admin" in e.value.detail.lower()
+            await fees.apply_concession(FakeRequest(body))
+        # got past the permission check: a concession also needs a discount category, so the caller is asked for one
+        assert e.value.status_code == 400 and "category" in e.value.detail.lower(), role
+
+
+def _not_refused_for_discount(exc):
+    return not (exc.status_code == 403 and "discount" in exc.detail.lower())
 
 
 @pytest.mark.anyio
-async def test_accountant_cannot_change_existing_sibling_discount_but_can_edit_other_fees(monkeypatch):
+async def test_sibling_discount_amounts_in_fee_config_follow_the_accountants_discount_switch(monkeypatch):
+    for switch in (False, True):
+        as_role(monkeypatch, fees, UserRole.ACCOUNTANT, discount=switch)
+        for field in ("sibling_admission_discount_amount", "sibling_tuition_discount_amount"):
+            try:
+                await fees.create_fee_component_config(FakeRequest({"class_name": "5th", field: 500}))
+                refused = False
+            except HTTPException as exc:
+                refused = not _not_refused_for_discount(exc)
+            except Exception:
+                refused = False                              # later steps need the full database
+            assert refused == (not switch), (switch, field)
+
+
+@pytest.mark.anyio
+async def test_changing_an_existing_sibling_discount_follows_the_switch_and_the_fine_stays_admin_only(monkeypatch):
     class Cfg(_Coll):
         async def find_one(self, *a, **k):
             return {"config_id": "c1", "class_name": "5th", "academic_year": "2026-2027",
@@ -138,49 +165,72 @@ async def test_accountant_cannot_change_existing_sibling_discount_but_can_edit_o
     db = _Db()
     db.fee_component_configs = Cfg()
     monkeypatch.setattr(fees, "db", db)
-    as_role(monkeypatch, fees, UserRole.ACCOUNTANT)
-    with pytest.raises(HTTPException) as e:        # changing the discount: refused
+    as_role(monkeypatch, fees, UserRole.ACCOUNTANT, discount=False)
+    with pytest.raises(HTTPException) as e:
         await fees.update_fee_component_config("c1", FakeRequest({"sibling_tuition_discount_amount": 999}))
     assert e.value.status_code == 403
-    # echoing the unchanged discount value while editing a fee is not a discount change: must not be a 403
+    # echoing the unchanged value while editing a fee is not a discount change
     try:
         await fees.update_fee_component_config("c1", FakeRequest(
             {"monthly_tuition": 1200, "sibling_tuition_discount_amount": 300, "sibling_admission_discount_amount": 1000}))
     except HTTPException as exc:
         assert exc.status_code != 403, exc.detail
     except Exception:
-        pass                                        # later steps need the full database; the role rule is what is under test
+        pass
+    as_role(monkeypatch, fees, UserRole.ACCOUNTANT, discount=True)
+    try:
+        await fees.update_fee_component_config("c1", FakeRequest({"sibling_tuition_discount_amount": 999}))
+    except HTTPException as exc:
+        assert _not_refused_for_discount(exc), exc.detail
+    except Exception:
+        pass
+    with pytest.raises(HTTPException) as e:                  # the daily fine stays admin-only whatever the switch
+        await fees.update_fee_component_config("c1", FakeRequest({"late_fee": 50}))
+    assert e.value.status_code == 403
 
 
 @pytest.mark.anyio
-async def test_accountant_cannot_flag_a_student_as_sibling_in_admission(monkeypatch):
-    as_role(monkeypatch, onboarding, UserRole.ACCOUNTANT)
+async def test_sibling_flag_in_admission_follows_the_accountants_discount_switch(monkeypatch):
+    as_role(monkeypatch, onboarding, UserRole.ACCOUNTANT, discount=False)
     for body in ({"is_sibling": True}, {"sibling_student_id": "stu_9"}):
         with pytest.raises(HTTPException) as e:
             await onboarding.start_onboarding(FakeRequest(body))
-        assert e.value.status_code == 403 and "sibling" in e.value.detail.lower()
+        assert e.value.status_code == 403 and "discount" in e.value.detail.lower()
+    as_role(monkeypatch, onboarding, UserRole.ACCOUNTANT, discount=True)
+    for body in ({"is_sibling": True}, {"sibling_student_id": "stu_9"}):
+        try:
+            await onboarding.start_onboarding(FakeRequest(body))
+        except HTTPException as exc:
+            assert _not_refused_for_discount(exc), exc.detail
+        except Exception:
+            pass
 
 
 @pytest.mark.anyio
-async def test_accountant_cannot_edit_discount_or_access_fields_on_a_student(monkeypatch):
+async def test_sibling_flag_on_a_student_follows_the_switch_and_access_fields_stay_admin_only(monkeypatch):
     old = {"student_id": "stu_1", "class_name": "5th", "section": "Blue", "academic_year": "2026-2027",
            "is_active": True, "is_sibling": False, "first_name": "Aarav"}
 
     async def writable(year):
         return None
 
-    monkeypatch.setattr(students, "db", _Db(old))
     monkeypatch.setattr("routes.fees.ensure_session_writable", writable)
-    as_role(monkeypatch, students, UserRole.ACCOUNTANT)
+    # switch off: the sibling flag is refused, as are access/status fields
+    monkeypatch.setattr(students, "db", _Db(old))
+    as_role(monkeypatch, students, UserRole.ACCOUNTANT, discount=False)
     for field, value in (("is_sibling", True), ("is_active", False), ("fee_status", "paid"), ("user_id", "x")):
         with pytest.raises(HTTPException) as e:
             await students.update_student("stu_1", FakeRequest({field: value}))
         assert e.value.status_code == 403, field
-    # an ordinary detail edit is allowed (reaches the database update)
+    # switch on: the sibling flag goes through, access/status fields are still refused
     db = _Db(old)
     monkeypatch.setattr(students, "db", db)
-    await students.update_student("stu_1", FakeRequest({"first_name": "Aarav K", "is_sibling": False}))
-    assert db.students.updates and db.students.updates[0]["$set"]["first_name"] == "Aarav K"
+    as_role(monkeypatch, students, UserRole.ACCOUNTANT, discount=True)
+    await students.update_student("stu_1", FakeRequest({"first_name": "Aarav K", "is_sibling": True}))
+    assert db.students.updates[0]["$set"]["is_sibling"] is True
+    with pytest.raises(HTTPException) as e:
+        await students.update_student("stu_1", FakeRequest({"is_active": False}))
+    assert e.value.status_code == 403
 
 
 @pytest.mark.anyio

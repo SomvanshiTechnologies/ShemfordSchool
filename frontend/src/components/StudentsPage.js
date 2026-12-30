@@ -155,7 +155,9 @@ const StudentsPage = () => {
   // Optional discount given at admission (admin only): a fixed rupee amount off the new student's unpaid fees
   const [onbDiscount, setOnbDiscount] = useState({ category_id: '', amount: '', reason: '' });
   const [onbDiscountCategories, setOnbDiscountCategories] = useState([]);
-  const onbDiscAmt = isAdmin ? Math.max(0, parseFloat(onbDiscount.amount) || 0) : 0;
+  // discounts: admin, or an accountant an admin has switched "can give discounts" on for
+  const canDiscount = isAdmin || (isAccountant && !!user?.can_apply_discount);
+  const onbDiscAmt = canDiscount ? Math.max(0, parseFloat(onbDiscount.amount) || 0) : 0;
   useEffect(() => {
     if (!isAdmin || onbStep !== 4) return;
     api.get('/fees/discount-categories').then(r => setOnbDiscountCategories(Array.isArray(r.data) ? r.data : [])).catch(() => setOnbDiscountCategories([]));
@@ -1444,8 +1446,8 @@ const StudentsPage = () => {
                     className="mt-0.5"
                     checked={onbData.is_sibling}
                     onChange={(e) => setOnbData({ ...onbData, is_sibling: e.target.checked })}
-                    disabled={!isAdmin}
-                    title={!isAdmin ? 'Only an admin can apply the sibling discount' : undefined}
+                    disabled={!canDiscount}
+                    title={!canDiscount ? 'Ask an admin to allow you to give discounts' : undefined}
                     data-testid="onb-is-sibling"
                   />
                   <span>
@@ -1506,8 +1508,8 @@ const StudentsPage = () => {
                   id="is_sibling"
                   checked={onbData.is_sibling}
                   onChange={e => setOnbData({...onbData, is_sibling: e.target.checked})}
-                  disabled={!isAdmin}
-                  title={!isAdmin ? 'Only an admin can apply the sibling discount' : undefined}
+                  disabled={!canDiscount}
+                  title={!canDiscount ? 'Ask an admin to allow you to give discounts' : undefined}
                   className="rounded"
                 />
                 <div>
@@ -1725,7 +1727,7 @@ const StudentsPage = () => {
               )}
 
               {/* Optional admission discount — admin only */}
-              {isAdmin && onbFeeData.fee_breakdown?.length > 0 && (
+              {canDiscount && onbFeeData.fee_breakdown?.length > 0 && (
                 <div className="border border-slate-200 rounded-2xl p-4 space-y-3" data-testid="onb-discount">
                   <p className="text-xs font-bold uppercase tracking-wider text-slate-500">
                     Discount <span className="font-normal normal-case text-slate-400">(optional — a fixed amount off this student's fees)</span>

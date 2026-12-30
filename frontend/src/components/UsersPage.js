@@ -16,6 +16,7 @@ import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
 import { Badge } from './ui/badge';
+import { Switch } from './ui/switch';
 import {
   Dialog,
   DialogContent,
@@ -184,6 +185,22 @@ const UsersPage = () => {
 
   // Toggle is_active on a user; backend cascades to db.students / db.employees
   const [togglingId, setTogglingId] = useState(null);
+  // Admin switch: may this accountant account give discounts? (admins always can)
+  const [discountSavingId, setDiscountSavingId] = useState(null);
+  const handleToggleDiscount = async (u, enabled) => {
+    if (discountSavingId) return;
+    setDiscountSavingId(u.user_id);
+    try {
+      await api.put(`/users/${u.user_id}/permissions`, { can_apply_discount: enabled });
+      toast.success(enabled ? `${u.name} can now give discounts` : `${u.name} can no longer give discounts`);
+      setUsers((rows) => rows.map((r) => (r.user_id === u.user_id ? { ...r, can_apply_discount: enabled } : r)));
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Could not change discount access');
+    } finally {
+      setDiscountSavingId(null);
+    }
+  };
+
   const handleToggleActive = async (u) => {
     if (togglingId) return;
     setTogglingId(u.user_id);
@@ -396,7 +413,20 @@ const UsersPage = () => {
                       </div>
                     </TableCell>
                     <TableCell className="hidden md:table-cell">{user.email}</TableCell>
-                    <TableCell>{getRoleBadge(user.role)}</TableCell>
+                    <TableCell>
+                      {getRoleBadge(user.role)}
+                      {user.role === 'accountant' && (
+                        <label className="mt-1.5 flex items-center gap-2 text-[11px] text-slate-600 cursor-pointer" data-testid={`discount-switch-${user.user_id}`}>
+                          <Switch
+                            checked={!!user.can_apply_discount}
+                            disabled={discountSavingId === user.user_id}
+                            onCheckedChange={(v) => handleToggleDiscount(user, v)}
+                            aria-label={`Allow ${user.name} to give discounts`}
+                          />
+                          Can give discounts
+                        </label>
+                      )}
+                    </TableCell>
                     <TableCell className="hidden md:table-cell">
                       <span className={`inline-flex items-center rounded px-2 py-0.5 text-xs font-medium ${user.is_active ? 'bg-emerald-50 text-emerald-700' : 'bg-gray-100 text-gray-500'}`}>
                         {user.is_active ? 'Active' : 'Inactive'}
