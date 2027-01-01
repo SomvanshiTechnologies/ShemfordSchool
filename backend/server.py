@@ -60,7 +60,9 @@ app = FastAPI(title="Shemford School Management System", lifespan=lifespan)
 # ── Serve uploaded files ──────────────────────────────────────────────────────
 _uploads_dir = ROOT_DIR / "uploads"
 _uploads_dir.mkdir(exist_ok=True)
-app.mount("/uploads", StaticFiles(directory=str(_uploads_dir)), name="uploads")
+# NOT mounted as a public folder any more: anyone who had (or guessed) a file URL could read birth certificates, IDs and
+    # receipts without signing in. Files are served only by the authenticated GET /api/file-view/{filename}, which also checks
+    # that the signed-in user is allowed to see that particular file.
 
 # Import all routers
 from routes.auth import router as auth_router

@@ -9,6 +9,7 @@ import logging
 import re
 
 from database import db
+from security import password_policy_error
 from models import (
     UserRole, UserBase, UserCreate, UserLogin, UserResponse, PasswordReset
 )
@@ -96,8 +97,9 @@ async def register_user(user: UserCreate):
             detail=f"Public registration is only available for parent accounts. Contact school admin for {user.role} accounts."
         )
 
-    if len(user.password) < 8:
-        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+    _pw_err = password_policy_error(user.password, user.email, user.name)
+    if _pw_err:
+        raise HTTPException(status_code=400, detail=_pw_err)
 
     user_obj = UserBase(email=user.email, name=user.name, role=allowed_public_role, phone=user.phone)
     user_dict = user_obj.model_dump()
@@ -128,8 +130,9 @@ async def admin_create_user(user: UserCreate, request: Request):
     if user.role not in valid_roles:
         raise HTTPException(status_code=400, detail=f"Invalid role. Must be one of: {', '.join(valid_roles)}")
 
-    if len(user.password) < 8:
-        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+    _pw_err = password_policy_error(user.password, user.email, user.name)
+    if _pw_err:
+        raise HTTPException(status_code=400, detail=_pw_err)
 
     user_obj = UserBase(email=user.email, name=user.name, role=user.role, phone=user.phone)
     user_dict = user_obj.model_dump()
@@ -561,8 +564,9 @@ async def reset_password(request: Request):
     if not token or not new_password:
         raise HTTPException(status_code=400, detail="Token and new_password are required")
 
-    if len(new_password) < 8:
-        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+    _pw_err = password_policy_error(new_password)
+    if _pw_err:
+        raise HTTPException(status_code=400, detail=_pw_err)
 
     reset = await db.password_resets.find_one({"token": token, "used": False}, {"_id": 0})
     if not reset:
@@ -609,8 +613,9 @@ async def student_reset_password(request: Request):
 
     if not admission_number or not date_of_birth:
         raise HTTPException(status_code=400, detail="Admission number and date of birth are required")
-    if len(new_password) < 8:
-        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+    _pw_err = password_policy_error(new_password)
+    if _pw_err:
+        raise HTTPException(status_code=400, detail=_pw_err)
 
     # ── Rate limit: max attempts per admission number per hour (brute-force
     #    guard on the DOB factor). Reuses the reset_attempts collection. ────────
@@ -678,8 +683,9 @@ async def change_password(request: Request):
     if not current_password or not new_password:
         raise HTTPException(status_code=400, detail="current_password and new_password are required")
 
-    if len(new_password) < 8:
-        raise HTTPException(status_code=400, detail="New password must be at least 8 characters")
+    _pw_err = password_policy_error(new_password)
+    if _pw_err:
+        raise HTTPException(status_code=400, detail=_pw_err)
 
     full_user = await db.users.find_one({"user_id": user["user_id"]}, {"_id": 0})
     if not verify_password(current_password, full_user.get("password_hash", "")):
@@ -869,6 +875,7 @@ async def admin_reset_user_password(user_id: str, request: Request):
     # without a lookup. An explicit password in the body always wins, and anyone
     # who is neither (e.g. a parent) still gets a random one.
     new_password = (body.get("password") or "").strip()
+    _typed = bool(new_password)            # typed by the admin (checked below); the defaults generated next are not
     if not new_password:
         _stu = await db.students.find_one(
             {"user_id": user_id}, {"_id": 0, "date_of_birth": 1}
@@ -884,6 +891,10 @@ async def admin_reset_user_password(user_id: str, request: Request):
     if not new_password:
         new_password = secrets.token_urlsafe(8)
 
+    if _typed:
+        _pw_err = password_policy_error(new_password)
+        if _pw_err:
+            raise HTTPException(status_code=400, detail=_pw_err)
     if len(new_password) < 6:
         raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
 

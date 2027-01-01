@@ -49,7 +49,15 @@ const AnnouncementsPage = () => {
   // When true, the existing voice note on editTarget is dropped on Save.
   const [discardExistingVoice, setDiscardExistingVoice] = useState(false);
 
+  // the audience the announcement had when the edit dialog opened: it is only sent back if the admin changes it
+  const [editInitialAudience, setEditInitialAudience] = useState('');
+  const audienceKey = (f) => JSON.stringify({
+    t: f.target_type || 'all', v: f.target_value || '',
+    a: (Array.isArray(f.target_audiences) ? [...f.target_audiences] : []).sort(),
+  });
+
   const openEdit = (a) => {
+    setEditInitialAudience(audienceKey(a));
     setEditTarget(a);
     setDiscardExistingVoice(false);
     setEditForm({
@@ -70,18 +78,20 @@ const AnnouncementsPage = () => {
     }
     setEditing(true);
     try {
-      const audiencePayload = buildAudiencePayload({
-        announcement_type: editTarget?.announcement_type,
-        target_audiences: editForm.target_audiences,
-        target_value: editForm.target_value,
-        use_class_filter: editForm.target_type === 'class',
-      });
       const payload = {
         title: editForm.title,
         content: editForm.content,
         priority: editForm.priority,
-        ...audiencePayload,
       };
+      // Audience: untouched unless the admin changed the ticks / class. (The create form's builder is NOT used here: it expects
+      // a single-select mode this dialog does not have, and silently turned every edit into "Everyone".)
+      if (audienceKey(editForm) !== editInitialAudience) {
+        const audiences = Array.isArray(editForm.target_audiences) ? editForm.target_audiences : [];
+        const cls = editForm.target_type === 'class' ? String(editForm.target_value || '').trim() : '';
+        if (cls) Object.assign(payload, { target_type: 'class', target_value: cls, target_audiences: audiences.length ? audiences : null });
+        else if (audiences.length === 0) Object.assign(payload, { target_type: 'all', target_value: null, target_audiences: null });
+        else Object.assign(payload, { target_type: 'audience', target_value: null, target_audiences: audiences });
+      }
       // If admin explicitly discarded the existing voice note, clear the link.
       // The eventual new-upload (below) will overwrite this with the fresh id.
       if (discardExistingVoice) {

@@ -541,19 +541,8 @@ async def _perform_upgrade_approval(upg: dict, user: dict, *, auto: bool = False
     # Assign the next available roll number in the destination class for the new
     # year. Roll numbers are per-year-per-class — carrying the old class's roll
     # over can collide with a student already holding it in the new class.
-    dest = await db.students.find(
-        {"class_name": upg["to_class"], "section": eff_section,
-         "stream": resolved_stream, "academic_year": upg["academic_year"],
-         "is_active": True, "student_id": {"$ne": upg["student_id"]}},
-        {"_id": 0, "roll_number": 1},
-    ).to_list(5000)
-    used_rolls = []
-    for d in dest:
-        try:
-            used_rolls.append(int(d.get("roll_number")))
-        except (TypeError, ValueError):
-            continue
-    new_roll = str(max(used_rolls) + 1) if used_rolls else "1"
+    from routes.students import get_next_roll_number
+    new_roll = str(await get_next_roll_number(upg["to_class"], eff_section, resolved_stream, upg["academic_year"]))
 
     await db.students.update_one(
         {"student_id": upg["student_id"]},

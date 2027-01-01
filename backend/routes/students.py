@@ -25,7 +25,13 @@ from auth_utils import (
     get_current_user, require_roles, generate_admission_number, create_audit_log,
     hash_password, student_default_password, get_teacher_assigned_classes, request_session, ensure_active_session,
     enforce_session_scope, can_give_discount,
+    can_see_student_fees, strip_student_private_fields, teacher_student_scope, teacher_can_see_student,
+    STUDENT_FEE_FIELDS, STUDENT_ADMIN_ONLY_FIELDS,
 )
+
+# A real address needs name@domain.extension (e.g. student@gmail.com). `student@gmail` and `not-an-email` are rejected.
+# The frontend edit form uses the identical rule.
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-']+@(?:[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}")
 
 router = APIRouter()
 
@@ -37,21 +43,33 @@ def _class_needs_stream(class_name: str) -> bool:
     return class_name in CLASSES_WITH_STREAMS
 
 
-async def get_next_roll_number(class_name: str, section: str, stream: Optional[str] = None) -> int:
+async def get_next_roll_number(class_name: str, section: str, stream: Optional[str] = None,
+                               academic_year: Optional[str] = None) -> int:
     """
-    Return the next sequential roll number for the given class-section
-    (and stream for 11th/12th). Uses an atomic MongoDB counter to prevent
-    race conditions when two students are admitted simultaneously.
+    Next roll number for a class-section (and stream for 11th/12th) IN THE GIVEN ACADEMIC YEAR.
+
+    Roll numbers restart at 1 every academic year (the unique index is year + class + section + stream + roll), and
+    continue from the highest number already in that group - including deactivated students, because they keep their
+    roll and the unique index counts them. An atomic counter per group keeps two simultaneous admissions apart.
     """
-    key = f"roll_{class_name}_{section}"
+    group = {"class_name": class_name, "section": section,
+             "stream": stream if stream else {"$in": [None, ""]}}
+    if academic_year:
+        group["academic_year"] = academic_year
+    highest = 0
+    async for d in db.students.find(group, {"_id": 0, "roll_number": 1}):
+        rn = str(d.get("roll_number") or "").strip()
+        if rn.isdigit():
+            highest = max(highest, int(rn))
+
+    key = f"roll_{academic_year or 'any'}_{class_name}_{section}"
     if stream:
         key += f"_{stream}"
+    # never hand out a number at or below one that is already used ...
+    await db.counters.update_one({"_id": key}, {"$max": {"seq": highest}}, upsert=True)
+    # ... then take the next one atomically
     counter = await db.counters.find_one_and_update(
-        {"_id": key},
-        {"$inc": {"seq": 1}},
-        upsert=True,
-        return_document=True,
-    )
+        {"_id": key}, {"$inc": {"seq": 1}}, return_document=True)
     return counter["seq"]
 
 
@@ -134,9 +152,6 @@ async def create_student(student: StudentCreate, request: Request):
                 detail=f"Stream cannot be assigned to {student.class_name}. Streams are only for Class 11th and 12th."
             )
 
-    # Auto-assign roll number (atomic — no race condition)
-    roll_number = str(await get_next_roll_number(student.class_name, student.section, student.stream))
-
     # Resolve parent_id from parent_email so parent can see their child
     parent_id = None
     if student.parent_email:
@@ -161,6 +176,8 @@ async def create_student(student: StudentCreate, request: Request):
     # Student is created in the session the admin is operating in, and numbered within that session.
     academic_year = request_session(request) or await active_session()
     await ensure_session_writable(academic_year)
+    # Auto-assign roll number: sequential from 1 for this academic year + class + section (atomic — no race condition)
+    roll_number = str(await get_next_roll_number(student.class_name, student.section, student.stream, academic_year))
     admission_number = await generate_admission_number(academic_year)
     student_obj = StudentBase(
         **payload,
@@ -216,16 +233,14 @@ async def get_students(
     if user["role"] == UserRole.STUDENT:
         student = await db.students.find_one({"user_id": user["user_id"]}, {"_id": 0})
         return {"students": [student] if student else [], "total": 1, "page": 1, "pages": 1}
-    elif user["role"] == UserRole.PARENT:
-        query["$or"] = [{"parent_id": user["user_id"]}, {"parent_email": user["email"]}]
+    scope = None     # who-may-see-whom restriction; combined with everything else by AND (search / filters cannot replace it)
+    if user["role"] == UserRole.PARENT:
+        scope = {"$or": [{"parent_id": user["user_id"]}, {"parent_email": user["email"]}]}
     elif user["role"] == UserRole.TEACHER:
-        assigned = await get_teacher_assigned_classes(user["user_id"])
-        if assigned:
-            query["$or"] = [{"class_name": a["class_name"], "section": a["section"]} for a in assigned]
-        else:
-            taught = await db.attendance.distinct("class_name", {"marked_by": user["user_id"]})
-            if taught:
-                query["class_name"] = {"$in": taught}
+        # a teacher sees only the students of their own class-sections - nobody when they have none
+        scope = {"$or": (await teacher_student_scope(user["user_id"])) or [{"student_id": {"$in": []}}]}
+    elif user["role"] not in (UserRole.ADMIN, UserRole.ACCOUNTANT):
+        raise HTTPException(status_code=403, detail="Access denied")
 
     if class_name:
         query["class_name"] = class_name
@@ -237,7 +252,7 @@ async def get_students(
             query["stream"] = {"$regex": f"^{re.escape(section)}$", "$options": "i"}
         else:
             query["section"] = section
-    if fee_status:
+    if fee_status and can_see_student_fees(user):      # fee data is not available to teachers, not even as a filter
         query["fee_status"] = fee_status
     # Default to the session the client is operating in (X-Academic-Year header)
     # when no explicit academic_year is given, so every /students consumer is
@@ -313,6 +328,12 @@ async def get_students(
         "web_login_enabled": 1, "last_upgraded_at": 1,
     }
 
+    if not can_see_student_fees(user):
+        for _f in STUDENT_FEE_FIELDS + STUDENT_ADMIN_ONLY_FIELDS:
+            LIST_FIELDS.pop(_f, None)
+    if scope:
+        query = {"$and": [query, scope]}
+
     limit = max(1, min(limit, 200))
     skip = (page - 1) * limit
 
@@ -354,9 +375,13 @@ async def get_student(student_id: str, request: Request):
         if student.get("parent_id") != user["user_id"]:
             raise HTTPException(status_code=403, detail="Access denied")
     elif user["role"] == UserRole.TEACHER:
-        pass  # Teachers can view any student in their class
+        # only students of the teacher's own class-sections, and without fee data
+        if not await teacher_can_see_student(user["user_id"], student):
+            raise HTTPException(status_code=403, detail="Access denied")
+    elif user["role"] not in (UserRole.ADMIN, UserRole.ACCOUNTANT):
+        raise HTTPException(status_code=403, detail="Access denied")
 
-    return student
+    return strip_student_private_fields(student, user)
 
 
 @router.put("/students/{student_id}")
@@ -409,6 +434,31 @@ async def update_student(student_id: str, request: Request):
             body[_pf] = _digits
     if phone_errors:
         raise HTTPException(status_code=400, detail=" | ".join(phone_errors.values()))
+
+    # Email addresses must be well-formed (the student's email is also their LOGIN id, so a malformed value would lock
+    # them out). Blank = leave/clear; only provided values are validated. Checked before anything is written.
+    email_errors = []
+    for _ef, _elabel in (("email", "Email"), ("parent_email", "Father/Guardian email"),
+                         ("father_email", "Father email"), ("mother_email", "Mother email")):
+        if _ef not in body:
+            continue
+        _ev = str(body.get(_ef) or "").strip()
+        if not _ev:
+            continue
+        if len(_ev) > 254 or not _EMAIL_RE.fullmatch(_ev):
+            email_errors.append(f"{_elabel} is not a valid email address")
+        else:
+            body[_ef] = _ev
+    if email_errors:
+        raise HTTPException(status_code=400, detail=" | ".join(email_errors))
+
+    # A login email belongs to one account only: refuse a clash BEFORE saving anything (it used to be saved first).
+    if str(body.get("email") or "").strip():
+        _clash = await db.users.find_one(
+            {"email": str(body["email"]).strip().lower(), "user_id": {"$ne": old_student.get("user_id")}},
+            {"_id": 0, "user_id": 1})
+        if _clash:
+            raise HTTPException(status_code=400, detail="That email is already used by another account. Please use a unique email.")
 
     # Validate class/section change
     new_class = body.get("class_name", old_student["class_name"])
@@ -488,13 +538,8 @@ async def update_student(student_id: str, request: Request):
     if "email" in body:
         new_email = (body.get("email") or "").strip().lower()
         uid = updated.get("user_id")
-        if new_email:
-            clash = await db.users.find_one(
-                {"email": new_email, "user_id": {"$ne": uid}}, {"_id": 0, "user_id": 1})
-            if clash:
-                raise HTTPException(status_code=400, detail="That email is already used by another account. Please use a unique email.")
-            if uid:
-                await db.users.update_one({"user_id": uid}, {"$set": {"email": new_email}})
+        if new_email and uid:   # (uniqueness was checked before the save)
+            await db.users.update_one({"user_id": uid}, {"$set": {"email": new_email}})
 
     # If class or stream changed, refresh fee status (full regen via upgradation flow)
     if "class_name" in changes or "stream" in changes:
@@ -521,18 +566,28 @@ async def toggle_web_login(student_id: str, request: Request):
 
 @router.patch("/students/web-login/bulk")
 async def bulk_toggle_web_login(request: Request):
-    """Enable/disable all students (or a given list): app visibility + login."""
+    """Enable/disable app visibility + login for the students NAMED in `student_ids`.
+
+    The list is mandatory: a missing or empty list is refused (it used to mean "every student in the school, all sessions,
+    inactive and Transfer-Certificate students included"). Nothing is changed unless the caller names the students."""
     user = await require_roles(UserRole.ADMIN)(request)
     body = await request.json()
     enabled = body.get("web_login_enabled")
     if not isinstance(enabled, bool):
         raise HTTPException(status_code=400, detail="web_login_enabled must be true or false")
-    student_ids = body.get("student_ids")  # None = all students
-    query = {"student_id": {"$in": student_ids}} if student_ids else {}
-    result = await db.students.update_many(query, {"$set": {"web_login_enabled": enabled}})
+    student_ids = body.get("student_ids")
+    if (not isinstance(student_ids, list) or not student_ids
+            or not all(isinstance(i, str) and i.strip() for i in student_ids)):
+        raise HTTPException(status_code=400,
+                            detail="student_ids must list the students to change (an empty list does NOT mean all students). Nothing was changed.")
+    ids = list(dict.fromkeys(i.strip() for i in student_ids))      # de-duplicated, order kept
+    if len(ids) > 500:
+        raise HTTPException(status_code=400, detail="At most 500 students can be changed in one request. Nothing was changed.")
+    result = await db.students.update_many({"student_id": {"$in": ids}}, {"$set": {"web_login_enabled": enabled}})
     await create_audit_log("student", "bulk", "web_login_bulk_toggle",
-                           {"web_login_enabled": enabled, "count": result.modified_count}, user)
-    return {"web_login_enabled": enabled, "modified": result.modified_count}
+                           {"web_login_enabled": enabled, "requested": len(ids), "matched": result.matched_count,
+                            "count": result.modified_count, "student_ids": ids}, user)
+    return {"web_login_enabled": enabled, "requested": len(ids), "matched": result.matched_count, "modified": result.modified_count}
 
 
 @router.delete("/students/{student_id}")
@@ -609,6 +664,7 @@ async def reset_student_password(student_id: str, request: Request):
         raise HTTPException(status_code=404, detail="Student not found")
 
     new_password = body.get("password")
+    _typed = bool(new_password)            # a password the admin typed is checked; the generated default is not
     if not new_password:
         # Admin-generated passwords are the student's date of birth (DDMMYYYY),
         # so the office can hand over credentials without looking anything up.
@@ -618,6 +674,11 @@ async def reset_student_password(student_id: str, request: Request):
         alphabet = string.ascii_letters + string.digits
         new_password = ''.join(secrets.choice(alphabet) for _ in range(10))
 
+    if _typed:
+        from security import password_policy_error
+        _pw_err = password_policy_error(new_password)
+        if _pw_err:
+            raise HTTPException(status_code=400, detail=_pw_err)
     if len(new_password) < 6:
         raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
 
@@ -702,7 +763,7 @@ async def bulk_upload_students(request: Request):
             admission_number = await generate_admission_number(_ay)
             s = {k: v for k, v in s.items() if k not in ("roll_number", "admission_number", "academic_year")}
             # every student needs a roll number: the unique (year, class, section, stream, roll) index rejects a second blank one
-            roll_number = str(await get_next_roll_number(s.get("class_name"), s.get("section"), s.get("stream")))
+            roll_number = str(await get_next_roll_number(s.get("class_name"), s.get("section"), s.get("stream"), _ay))
             student_obj = StudentBase(**s, admission_number=admission_number, academic_year=_ay, roll_number=roll_number)
             student_dict = student_obj.model_dump()
             student_dict["created_at"] = student_dict["created_at"].isoformat()
@@ -770,7 +831,7 @@ async def upload_students_csv(request: Request, file: UploadFile = File(...)):
 
             admission_number = await generate_admission_number(_csv_ay)
             student_data.pop("roll_number", None)
-            roll_number = str(await get_next_roll_number(student_data["class_name"], student_data["section"], student_data.get("stream")))
+            roll_number = str(await get_next_roll_number(student_data["class_name"], student_data["section"], student_data.get("stream"), _csv_ay))
             student_obj = StudentBase(**student_data, admission_number=admission_number, academic_year=_csv_ay, roll_number=roll_number)
             student_dict = student_obj.model_dump()
             student_dict["created_at"] = student_dict["created_at"].isoformat()
@@ -1203,14 +1264,14 @@ async def csv_import(request: Request):
                 clash = await db.students.find_one({
                     "class_name": class_name,
                     "section":    section,
+                    "academic_year": acad_year,
                     "roll_number": str(roll_override),
-                    "is_active":  True,
                 }, {"_id": 0, "roll_number": 1})
                 if clash:
                     raise ValueError(f"Roll number {roll_override} already taken in {class_name}-{section}")
                 roll_number = str(roll_override)
             else:
-                roll_number = str(await get_next_roll_number(class_name, section, stream))
+                roll_number = str(await get_next_roll_number(class_name, section, stream, acad_year))
 
             # ── Build and insert student ─────────────────────────────────────
             student_obj = StudentBase(

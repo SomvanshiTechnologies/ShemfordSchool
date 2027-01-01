@@ -10,6 +10,26 @@ from pymongo import ASCENDING, DESCENDING, TEXT
 logger = logging.getLogger(__name__)
 
 
+async def _fix_holiday_index(db):
+    """
+    Holidays are soft-deleted (is_active=false). The old unique index on (date, is_active) allowed only ONE removed holiday
+    per date, so removing the same date a second time failed with a duplicate-key error and the day stayed blocked.
+    Replace it with a PARTIAL unique index: at most one ACTIVE holiday per date, any number of removed ones.
+    Safe to run on every startup (idempotent); never touches holiday documents.
+    """
+    try:
+        info = await db.holidays.index_information()
+        old = info.get("date_1_is_active_1")
+        if old and not old.get("partialFilterExpression"):
+            await db.holidays.drop_index("date_1_is_active_1")
+            logger.info("Dropped the old holidays unique index date_1_is_active_1")
+        await db.holidays.create_index(
+            [("date", ASCENDING)], unique=True, name="holiday_date_active_uniq",
+            partialFilterExpression={"is_active": True}, background=True)
+    except Exception as e:                      # e.g. two ACTIVE holidays already share a date: report, do not crash startup
+        logger.warning(f"Holiday index fix skipped: {e}")
+
+
 async def create_indexes(db):
     """
     Create all compound indexes for the Shemford School ERP.
@@ -217,7 +237,8 @@ async def create_indexes(db):
         db.issues.create_index([("status", ASCENDING), ("created_at", DESCENDING)], background=True),
 
         # ── holidays ──────────────────────────────────────────────────────────
-        db.holidays.create_index([("date", ASCENDING), ("is_active", ASCENDING)], unique=True, background=True),
+        # (the unique date index lives in _fix_holiday_index: it must only cover ACTIVE holidays, because a removed holiday
+        #  is kept as is_active=false and the same date can be added and removed any number of times)
 
         # ── password_resets ───────────────────────────────────────────────────
         db.password_resets.create_index([("token", ASCENDING)], unique=True, sparse=True, background=True),
@@ -263,6 +284,7 @@ async def create_indexes(db):
     ]
 
     results = await asyncio.gather(*idx_tasks, return_exceptions=True)
+    await _fix_holiday_index(db)
     created = 0
     errors = 0
     for r in results:

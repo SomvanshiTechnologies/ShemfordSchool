@@ -1887,6 +1887,15 @@ async def reverse_payment(payment_id: str, request: Request):
                       "receipt_number": (prev or {}).get("receipt_number")},
              "$pull": {"payment_allocations": {"payment_id": payment_id}}}))
 
+    # Every reversal of a receipt gets its own reference: REV-<receipt>-01, -02, -03 ... The receipt number is unique in the
+    # database, so a second reversal of the same receipt used to collide with the first and fail. The counter is atomic (two
+    # simultaneous reversals cannot get the same number) and starts after any reversals that already exist.
+    _seq_key = f"rev_seq_{payment_id}"
+    _existing = await db.fee_payments.count_documents({"reversal_of": payment_id})
+    await db.counters.update_one({"_id": _seq_key}, {"$max": {"seq": _existing}}, upsert=True)
+    _ctr = await db.counters.find_one_and_update({"_id": _seq_key}, {"$inc": {"seq": 1}}, return_document=True)
+    reversal_receipt = f"REV-{payment.get('receipt_number') or payment_id}-{int(_ctr['seq']):02d}"
+
     reversal = {
         "payment_id": f"rev_{uuid.uuid4().hex[:12]}",
         "student_id": payment["student_id"],
@@ -1895,7 +1904,7 @@ async def reverse_payment(payment_id: str, request: Request):
         "payment_date": today_iso,
         "payment_method": payment.get("payment_method", "cash"),
         "transaction_id": None,
-        "receipt_number": f"REV-{payment.get('receipt_number') or payment_id}",
+        "receipt_number": reversal_receipt,
         "collected_by": user["user_id"],
         "remarks": f"Reversal of {payment.get('receipt_number') or payment_id}: {reason}",
         "academic_year": payment.get("academic_year", ""),

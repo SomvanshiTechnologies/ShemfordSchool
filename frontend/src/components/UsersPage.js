@@ -370,7 +370,7 @@ const UsersPage = () => {
 
       {/* Users Table */}
       {filteredUsers.length > 0 && (
-        <p className="text-xs text-muted-foreground mb-2">Showing {filteredUsers.length} of {users.length} user{users.length !== 1 ? 's' : ''}</p>
+        <p className="text-xs text-muted-foreground mb-2">Showing {filteredUsers.length} of {Math.max(totalUsers, users.length)} user{Math.max(totalUsers, users.length) !== 1 ? 's' : ''}</p>
       )}
       <Card>
         <CardContent className="p-0">

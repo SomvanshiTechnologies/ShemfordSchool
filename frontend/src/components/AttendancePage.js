@@ -237,21 +237,41 @@ const MarkAttendanceView = () => {
     setAttendanceData(n);
   };
 
-  const saveAttendance = async () => {
+  // Students nobody has marked are never saved as absent silently: the teacher is asked first.
+  const [unmarkedAsk, setUnmarkedAsk] = useState(null);       // list of unmarked students while the question is open
+  const requestSave = () => {
+    const unmarked = students.filter(s => !attendanceData[s.student_id]);
+    if (unmarked.length > 0) { setUnmarkedAsk(unmarked); return; }
+    saveAttendance(false);
+  };
+
+  const saveAttendance = async (markUnmarkedAbsent = false) => {
     setSaving(true);
     try {
-      const records = students.map(s => ({
+      // only real marks are sent; the unmarked ones become absent only on the teacher's explicit confirmation
+      const records = students.filter(s => attendanceData[s.student_id]).map(s => ({
         entity_type: 'student', entity_id: s.student_id, date: selectedDate,
-        status: attendanceData[s.student_id] || 'absent', class_name: selectedClass, section: selectedSection,
+        status: attendanceData[s.student_id], class_name: selectedClass, section: selectedSection,
       }));
-      const res = await api.post('/attendance', { class_name: selectedClass, section: selectedSection, date: selectedDate, records });
+      if (markUnmarkedAbsent) {
+        setAttendanceData(prev => {
+          const n = { ...prev };
+          students.forEach(s => { if (!n[s.student_id]) n[s.student_id] = 'absent'; });
+          return n;                                            // the table now shows what is saved
+        });
+      }
+      const res = await api.post('/attendance', {
+        class_name: selectedClass, section: selectedSection, date: selectedDate, records,
+        ...(markUnmarkedAbsent ? { mark_unmarked_absent: true } : {}),
+      });
       toast.success(res.data.message || 'Attendance saved & locked');
       if (res.data.parents_notified > 0) {
         toast.info(`${res.data.parents_notified} absent parent(s) notified`);
       }
       setSessionStatus({ submitted: true, is_locked: true, ...res.data });
     } catch (error) {
-      toast.error(error.response?.data?.detail || 'Failed to save attendance');
+      const d = error.response?.data?.detail;
+      toast.error((d && typeof d === 'object' ? d.message : d) || 'Failed to save attendance');
     } finally { setSaving(false); }
   };
 
@@ -440,7 +460,7 @@ const MarkAttendanceView = () => {
               {canEdit && students.length > 0 && !isHoliday && (
                 <>
                   <Button variant="outline" onClick={markAllPresent} className="rounded-xl text-xs" data-testid="mark-all-present"><CheckCircle className="h-4 w-4 mr-2" strokeWidth={1.5} /> Mark All Present</Button>
-                  <Button onClick={saveAttendance} disabled={saving} className="bg-slate-900 text-white hover:bg-slate-800 rounded-xl text-xs" data-testid="save-attendance">
+                  <Button onClick={requestSave} disabled={saving} className="bg-slate-900 text-white hover:bg-slate-800 rounded-xl text-xs" data-testid="save-attendance">
                     {saving ? <><Loader2 className="h-4 w-4 mr-2 animate-spin" />Saving...</> : <><Save className="h-4 w-4 mr-2" strokeWidth={1.5} />{isLocked && isAdmin ? 'Override & Save' : 'Submit & Lock'}</>}
                   </Button>
                 </>
@@ -997,6 +1017,30 @@ const MarkAttendanceView = () => {
       </Tabs>
 
       {/* Holiday Delete Confirmation */}
+      {/* Students nobody marked are never saved as absent without this explicit confirmation */}
+      <AlertDialog open={!!unmarkedAsk} onOpenChange={(open) => { if (!open) setUnmarkedAsk(null); }}>
+        <AlertDialogContent data-testid="unmarked-confirm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>{unmarkedAsk?.length} student{unmarkedAsk?.length === 1 ? ' has' : 's have'} not been marked</AlertDialogTitle>
+            <AlertDialogDescription>
+              {unmarkedAsk?.length} student{unmarkedAsk?.length === 1 ? ' has' : 's have'} not been marked. Do you want to mark {unmarkedAsk?.length === 1 ? 'them' : 'them'} absent and submit?
+              {unmarkedAsk && unmarkedAsk.length > 0 && (
+                <span className="mt-2 block text-xs text-slate-500">
+                  {unmarkedAsk.slice(0, 8).map(s => `${s.first_name} ${s.last_name}`).join(', ')}{unmarkedAsk.length > 8 ? ` and ${unmarkedAsk.length - 8} more` : ''}
+                </span>
+              )}
+              <span className="mt-2 block text-xs text-slate-500">Parents of students marked absent are notified.</span>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid="unmarked-go-back">Go back and mark them</AlertDialogCancel>
+            <AlertDialogAction data-testid="unmarked-confirm-btn" onClick={() => { setUnmarkedAsk(null); saveAttendance(true); }}>
+              Mark {unmarkedAsk?.length} absent and submit
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       <AlertDialog open={!!deleteHolidayTarget} onOpenChange={(open) => !open && setDeleteHolidayTarget(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>

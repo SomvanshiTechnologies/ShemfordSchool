@@ -648,8 +648,10 @@ async def change_password(request: Request):
 
     if not current_password or not new_password:
         raise HTTPException(status_code=400, detail="current_password and new_password are required")
-    if len(new_password) < 8:
-        raise HTTPException(status_code=400, detail="New password must be at least 8 characters")
+    from security import password_policy_error
+    _pw_err = password_policy_error(new_password)
+    if _pw_err:
+        raise HTTPException(status_code=400, detail=_pw_err)
 
     full_user = await db.users.find_one({"user_id": user["user_id"]}, {"_id": 0})
     if not verify_password(current_password, full_user.get("password_hash", "")):

@@ -11,6 +11,7 @@ Security standards:
 - All critical actions audit-logged
 """
 import bcrypt
+import re
 import jwt
 import os
 import uuid
@@ -525,3 +526,60 @@ async def get_teacher_assigned_classes(user_id: str) -> list:
             if sec.get("class_teacher_id") == emp_id:
                 assigned.append({"class_name": cls["name"], "section": sec["section_name"]})
     return assigned
+
+
+# ── Teacher access to students: only their own classes, and no finance data ────────────────────────────────────────
+
+# Roles that may see a student's fee information (finance staff; a student/parent only ever gets their own record).
+FEE_VISIBLE_ROLES = ("admin", "accountant", "student", "parent")
+# Fee / discount related fields on a student record, and the admin-only app-login switch.
+STUDENT_FEE_FIELDS = ("fee_status", "is_sibling", "sibling_student_id", "fee_discounts", "monthly_discount")
+STUDENT_ADMIN_ONLY_FIELDS = ("web_login_enabled", "app_locked")
+
+
+def can_see_student_fees(user: dict) -> bool:
+    return (user or {}).get("role") in FEE_VISIBLE_ROLES
+
+
+def strip_student_private_fields(doc: dict, user: dict) -> dict:
+    """Remove the fields a role may not see from one student record (teachers: fee data and app-login switches)."""
+    if doc is None or can_see_student_fees(user):
+        return doc
+    for f in STUDENT_FEE_FIELDS + STUDENT_ADMIN_ONLY_FIELDS:
+        doc.pop(f, None)
+    return doc
+
+
+async def teacher_student_scope(user_id: str) -> list:
+    """
+    Mongo conditions (to be OR-ed) selecting the students a TEACHER may see:
+      1. every class-section the teacher is class teacher of (Classes page assignment), and
+      2. for teachers with no formal assignment, the class-sections where they have marked attendance.
+    An empty list means the teacher has no classes, so they see no students at all (it used to mean "everyone").
+    For 11th/12th the section IS the stream, so a student also matches on their stream (case-insensitive).
+    """
+    pairs = {(a["class_name"], a["section"]) for a in await get_teacher_assigned_classes(user_id)}
+    if not pairs:
+        rows = await db.attendance.aggregate([
+            {"$match": {"marked_by": user_id, "entity_type": "student", "class_name": {"$ne": None}, "section": {"$ne": None}}},
+            {"$group": {"_id": {"c": "$class_name", "s": "$section"}}},
+        ]).to_list(200)
+        pairs = {(r["_id"]["c"], r["_id"]["s"]) for r in rows}
+    return [
+        {"class_name": c, "$or": [{"section": s}, {"stream": {"$regex": f"^{_re.escape(str(s))}$", "$options": "i"}}]}
+        for c, s in sorted(pairs)
+    ]
+
+
+async def teacher_can_see_student(user_id: str, student: dict) -> bool:
+    """True when `student` belongs to one of the teacher's class-sections."""
+    for cond in await teacher_student_scope(user_id):
+        if student.get("class_name") != cond["class_name"]:
+            continue
+        for alt in cond["$or"]:
+            if "section" in alt and student.get("section") == alt["section"]:
+                return True
+            rx = alt.get("stream", {}).get("$regex") if "stream" in alt else None
+            if rx and student.get("stream") and re.fullmatch(rx, str(student["stream"]), re.IGNORECASE):
+                return True
+    return False

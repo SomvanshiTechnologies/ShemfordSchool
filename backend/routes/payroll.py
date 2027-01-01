@@ -26,7 +26,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -70,13 +70,26 @@ from reportlab.platypus import (
 from database import db
 from models import UserRole, PayrollRecord, PayrollStatus
 from auth_utils import get_current_user, require_roles, create_audit_log, get_rid, ensure_active_session
-from security import decrypt_bank_fields
+from security import decrypt_bank_fields, mask_account_number
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
 SCHOOL_NAME    = "Shemford Futuristic School"
 SCHOOL_ADDRESS = "Shemford School Campus"
+
+def _public_payroll(rec: dict) -> dict:
+    """A payroll record as returned by the API: the full bank account number is never included, only its last four digits
+    (older rows that still hold the full number are masked here too)."""
+    if not rec:
+        return rec
+    out = dict(rec)
+    full = out.pop("bank_account_number", None)
+    last4 = out.get("bank_account_last4") or (mask_account_number(full)[-4:] if full else None)
+    out["bank_account_last4"] = last4
+    out["bank_account_masked"] = ("X" * 8 + last4) if last4 else None
+    return out
+
 
 # ── Request schemas ───────────────────────────────────────────────────────────
 
@@ -85,16 +98,19 @@ class GeneratePayrollRequest(BaseModel):
     year: int
     employee_ids: Optional[List[str]] = None  # None = all active employees
     overwrite: bool = False                 # allow re-generation (admin override)
+    lwp_days: float = 0.0                   # Leave-Without-Pay days applied to EVERY generated record (0 = none); per-employee
+                                            # changes are made afterwards with "Edit deductions"
 
 
 class UpdatePayrollRequest(BaseModel):
-    other_deductions: Optional[float] = None
+    # amounts and days can never be negative (a negative deduction would silently raise the salary)
+    other_deductions: Optional[float] = Field(None, ge=0)
     deduction_remarks: Optional[str] = None
-    lwp_days: Optional[float] = None
+    lwp_days: Optional[float] = Field(None, ge=0)
     remarks: Optional[str] = None
-    pf_deduction: Optional[float] = None
-    esi_deduction: Optional[float] = None
-    tds_deduction: Optional[float] = None
+    pf_deduction: Optional[float] = Field(None, ge=0)
+    esi_deduction: Optional[float] = Field(None, ge=0)
+    tds_deduction: Optional[float] = Field(None, ge=0)
 
 
 class MarkPaidRequest(BaseModel):
@@ -200,6 +216,10 @@ async def generate_payroll(body: GeneratePayrollRequest, request: Request, backg
         raise HTTPException(status_code=400, detail="Invalid year.")
 
     month_year = f"{body.year}-{body.month:02d}"
+    days_in_month = calendar.monthrange(body.year, body.month)[1]
+    if body.lwp_days < 0 or body.lwp_days > days_in_month:
+        raise HTTPException(status_code=400,
+                            detail=f"LWP days must be between 0 and {days_in_month} (the days in {calendar.month_name[body.month]} {body.year}).")
 
     # Fetch employees
     query: dict = {"is_active": True}
@@ -236,7 +256,7 @@ async def generate_payroll(body: GeneratePayrollRequest, request: Request, backg
                     eid, ", ".join(missing_bank)
                 )
 
-            calc = calculate_payroll(emp, body.month, body.year)
+            calc = calculate_payroll(emp, body.month, body.year, lwp_days=body.lwp_days)
 
             record = PayrollRecord(
                 employee_id=eid,
@@ -244,7 +264,8 @@ async def generate_payroll(body: GeneratePayrollRequest, request: Request, backg
                 year=body.year,
                 month_year=month_year,
                 generated_by=user["user_id"],
-                bank_account_number=emp.get("bank_account_number"),
+                bank_account_number=None,                      # never copied: the full number stays on the (encrypted) employee record
+                bank_account_last4=(mask_account_number(emp.get("bank_account_number")) or "")[-4:] or None,
                 bank_ifsc=emp.get("bank_ifsc"),
                 bank_name=emp.get("bank_name"),
                 **calc,
@@ -368,7 +389,7 @@ async def list_payroll(
         r["designation"]   = emp.get("designation", "")
         r["department"]    = emp.get("department", "")
 
-    return records
+    return [_public_payroll(r) for r in records]
 
 
 # ── GET /payroll/{payroll_id} ─────────────────────────────────────────────────
@@ -404,13 +425,14 @@ async def get_payroll_record(payroll_id: str, request: Request):
     emp = await db.employees.find_one({"employee_id": record["employee_id"]}, {"_id": 0})
     if emp:
         emp_data = decrypt_bank_fields(emp)
-        # Strip sensitive bank fields from non-admin responses for the teacher viewing their own slip
+        # The full account number is never returned here; a teacher viewing their own slip does not even get the IFSC.
+        emp_data["bank_account_number"] = mask_account_number(emp_data.get("bank_account_number")) or None
         if user["role"] == UserRole.TEACHER:
             emp_data.pop("bank_account_number", None)
             emp_data.pop("bank_ifsc", None)
         record["employee"] = emp_data
 
-    return record
+    return _public_payroll(record)
 
 
 # ── PATCH /payroll/{payroll_id} ───────────────────────────────────────────────
@@ -460,9 +482,15 @@ async def update_payroll(payroll_id: str, body: UpdatePayrollRequest, request: R
         tds    = updates.get("tds_deduction",     record.get("tds_deduction", 0))
         per_day = record["per_day_salary"]
 
+        if float(lwp) > float(record["working_days"]):
+            raise HTTPException(status_code=400,
+                                detail=f"LWP days ({float(lwp):g}) cannot be more than the working days ({float(record['working_days']):g}).")
         lwp_deduction    = round(float(lwp) * per_day, 2)
         total_deductions = round(lwp_deduction + float(pf) + float(esi) + float(tds) + float(other), 2)
         net_salary       = round(record["gross_salary"] - total_deductions, 2)
+        if net_salary < 0:
+            raise HTTPException(status_code=400,
+                                detail=f"The deductions (Rs.{total_deductions:,.2f}) are more than the gross salary (Rs.{record['gross_salary']:,.2f}).")
         present_days     = record["working_days"] - float(lwp)
 
         updates.update({
@@ -474,7 +502,7 @@ async def update_payroll(payroll_id: str, body: UpdatePayrollRequest, request: R
 
     await db.payroll.update_one({"payroll_id": payroll_id}, {"$set": updates})
     await create_audit_log("payroll", payroll_id, "update", updates, user)
-    return await db.payroll.find_one({"payroll_id": payroll_id}, {"_id": 0})
+    return _public_payroll(await db.payroll.find_one({"payroll_id": payroll_id}, {"_id": 0}))
 
 
 # ── POST /payroll/{payroll_id}/approve ────────────────────────────────────────
@@ -494,11 +522,15 @@ async def approve_payroll(payroll_id: str, request: Request):
     # If bank details are missing from the payroll snapshot, pull the latest
     # values from the employee record (admin may have added them after generation).
     bank_patch = {}
-    if not record.get("bank_account_number") or not record.get("bank_ifsc"):
-        emp_live = await db.employees.find_one({"employee_id": record.get("employee_id")}, {"_id": 0})
+    has_account = bool(record.get("bank_account_last4") or record.get("bank_account_number"))
+    if not has_account or not record.get("bank_ifsc"):
+        emp_live = decrypt_bank_fields(
+            await db.employees.find_one({"employee_id": record.get("employee_id")}, {"_id": 0}) or {})
         if emp_live:
-            if not record.get("bank_account_number") and emp_live.get("bank_account_number"):
-                bank_patch["bank_account_number"] = emp_live["bank_account_number"]
+            if not has_account and emp_live.get("bank_account_number"):
+                # only the last four digits are kept on the payroll row
+                bank_patch["bank_account_last4"] = mask_account_number(emp_live["bank_account_number"])[-4:]
+                has_account = True
             if not record.get("bank_ifsc") and emp_live.get("bank_ifsc"):
                 bank_patch["bank_ifsc"] = emp_live["bank_ifsc"]
             if not record.get("bank_account_holder") and emp_live.get("bank_account_holder"):
@@ -508,7 +540,7 @@ async def approve_payroll(payroll_id: str, request: Request):
             record.update(bank_patch)
 
     missing = []
-    if not record.get("bank_account_number"):
+    if not has_account:
         missing.append("Bank Account Number")
     if not record.get("bank_ifsc"):
         missing.append("IFSC Code")
@@ -643,7 +675,7 @@ async def get_employee_payroll(
     return {
         "employee_id": employee_id,
         "employee_name": f"{target_emp['first_name']} {target_emp['last_name']}".strip(),
-        "records": records,
+        "records": [_public_payroll(r) for r in records],
         "total": len(records),
     }
 
@@ -784,7 +816,7 @@ async def export_payroll_excel(
     month_year: str = Query(..., description="Format: YYYY-MM"),
     status: Optional[str] = None,
 ):
-    await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
+    user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
 
     query: dict = {"month_year": month_year}
     if status:
@@ -800,7 +832,12 @@ async def export_payroll_excel(
     ).to_list(len(emp_ids))
     emp_map = {e["employee_id"]: decrypt_bank_fields(e) for e in emps}
 
-    xlsx_bytes = _generate_excel_export(records, emp_map, month_year)
+    # The "Bank Transfer" sheet is the file uploaded to the bank, so it needs the full account numbers: ADMIN ONLY, and the export is
+    # recorded in the audit trail. An accountant gets the same workbook with the numbers masked.
+    full = user["role"] == UserRole.ADMIN
+    xlsx_bytes = _generate_excel_export(records, emp_map, month_year, reveal_full_account=full)
+    await create_audit_log("payroll", month_year, "export_excel",
+                           {"records": len(records), "full_account_numbers": full}, user)
     filename   = f"Payroll_{month_year}.xlsx"
     return StreamingResponse(
         io.BytesIO(xlsx_bytes),
@@ -897,7 +934,7 @@ def _generate_payslip_pdf(record: dict, emp: dict) -> bytes:
         ["Employee Name", emp_name,         "Employee ID",  emp.get("employee_id", "")],
         ["Designation",   emp.get("designation", "—"),  "Department",   emp.get("department", "—")],
         ["Joining Date",  emp.get("joining_date", "—"), "Status",       record.get("status", "").upper()],
-        ["Bank Account",  emp.get("bank_account_number", "—"), "IFSC",  emp.get("bank_ifsc", "—")],
+        ["Bank Account",  mask_account_number(emp.get("bank_account_number")) or "—", "IFSC",  emp.get("bank_ifsc", "—")],
     ]
     emp_table = Table(emp_table_data, colWidths=[3*cm, 6.5*cm, 3*cm, 6*cm])
     emp_table.setStyle(TableStyle([
@@ -1235,7 +1272,7 @@ def _generate_payroll_summary_pdf(records: list, emp_map: dict, month_year: str)
 
 # ── Excel generation helper ───────────────────────────────────────────────────
 
-def _generate_excel_export(records: list, emp_map: dict, month_year: str) -> bytes:
+def _generate_excel_export(records: list, emp_map: dict, month_year: str, reveal_full_account: bool = False) -> bytes:
     wb = Workbook()
     ws = wb.active
     ws.title = f"Payroll {month_year}"
@@ -1294,7 +1331,7 @@ def _generate_excel_export(records: list, emp_map: dict, month_year: str) -> byt
             emp.get("department", ""),
             emp.get("phone", ""),
             emp.get("address", ""),
-            emp.get("bank_account_number", r.get("bank_account_number", "")),
+            mask_account_number(emp.get("bank_account_number") or r.get("bank_account_number")) or (("X" * 8 + r["bank_account_last4"]) if r.get("bank_account_last4") else ""),
             emp.get("bank_ifsc",           r.get("bank_ifsc", "")),
             emp.get("bank_name",           r.get("bank_name", "")),
             round(r["gross_salary"], 2),
@@ -1358,7 +1395,8 @@ def _generate_excel_export(records: list, emp_map: dict, month_year: str) -> byt
         name = f"{emp.get('first_name', '')} {emp.get('last_name', '')}".strip()
         row  = [
             i, name,
-            emp.get("bank_account_number", r.get("bank_account_number", "")),
+            (emp.get("bank_account_number") or r.get("bank_account_number") or "") if reveal_full_account else
+            (mask_account_number(emp.get("bank_account_number") or r.get("bank_account_number")) or ""),
             emp.get("bank_ifsc",           r.get("bank_ifsc", "")),
             emp.get("bank_name",           r.get("bank_name", "")),
             round(r["net_salary"], 2),

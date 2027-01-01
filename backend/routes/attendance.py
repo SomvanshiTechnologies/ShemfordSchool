@@ -1,3 +1,4 @@
+import re
 """
 Realistic Attendance System.
 - Teacher: Class -> Section -> Date -> mark all -> Submit (locks)
@@ -15,6 +16,7 @@ from datetime import datetime, timezone
 
 from database import db
 from models import UserRole, AttendanceRecord, AttendanceSession, Holiday
+from models import CLASSES_WITH_STREAMS
 from auth_utils import get_current_user, require_roles, create_audit_log, get_teacher_assigned_classes, request_session, active_session_name, session_date_bounds, ensure_active_session, enforce_session_scope
 
 router = APIRouter()
@@ -105,6 +107,38 @@ async def submit_attendance(request: Request):
             status_code=400,
             detail=f"Attendance for {class_name}-{section} on {date} is already submitted and locked. Contact admin to override."
         )
+
+    # Students of this class-section who are NOT in the submission were never marked. They are not silently saved as absent:
+    # the caller must say so explicitly (mark_unmarked_absent=true, after the teacher confirmed), otherwise nothing is saved.
+    roster = {"class_name": class_name, "is_active": True}
+    if class_name in CLASSES_WITH_STREAMS:
+        roster["stream"] = {"$regex": f"^{re.escape(section)}$", "$options": "i"}     # 11th/12th: the section IS the stream
+    else:
+        roster["section"] = section
+    try:
+        roster["academic_year"] = _ay
+    except NameError:
+        pass
+    marked_ids = {(r.get("entity_id") or r.get("student_id")) for r in records
+                  if r.get("status") in ("present", "absent", "leave")}
+    unmarked = []
+    for stu in await db.students.find(roster, {"_id": 0, "student_id": 1, "first_name": 1, "last_name": 1, "admission_date": 1}).to_list(2000):
+        if stu["student_id"] in marked_ids:
+            continue
+        if (stu.get("admission_date") or "")[:10] > date:          # not admitted yet on that date: nothing to mark
+            continue
+        unmarked.append(stu)
+    if unmarked and not body.get("mark_unmarked_absent"):
+        n = len(unmarked)
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "unmarked_students", "count": n,
+                    "message": f"{n} student{' has' if n == 1 else 's have'} not been marked. Mark {'them' if n != 1 else 'the student'} "
+                               f"or confirm that {'they' if n != 1 else 'the student'} should be marked absent.",
+                    "students": [f"{u.get('first_name', '')} {u.get('last_name', '')}".strip() for u in unmarked[:50]]})
+    if unmarked:                                                     # explicit confirmation given: these become absent
+        records = list(records) + [{"entity_id": u["student_id"], "status": "absent", "remarks": "Not marked - confirmed absent at submit"}
+                                   for u in unmarked]
 
     present_count = 0
     absent_count = 0

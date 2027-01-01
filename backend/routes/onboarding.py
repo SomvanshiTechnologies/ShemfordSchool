@@ -605,9 +605,9 @@ async def complete_onboarding(onboarding_id: str, request: Request):
     # Past (archived) years are read-only — can't admit into a closed session.
     await ensure_session_writable(academic_year)
 
-    # Auto-assign roll number (class-section-stream scoped, sequential from 1)
+    # Auto-assign roll number (academic year + class-section-stream scoped, sequential from 1)
     roll_number = str(await get_next_roll_number(
-        app["class_name"], app["section"], app.get("stream")
+        app["class_name"], app["section"], app.get("stream"), academic_year
     ))
 
     # Create student record

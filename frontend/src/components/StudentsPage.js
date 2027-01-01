@@ -168,6 +168,10 @@ const StudentsPage = () => {
   const [onbDiscountCategories, setOnbDiscountCategories] = useState([]);
   // discounts: admin, or an accountant an admin has switched "can give discounts" on for
   const canDiscount = isAdmin || (isAccountant && !!user?.can_apply_discount);
+  // Fee status is finance information: shown to admin/accountant only (the server no longer sends it to teachers). The app-login
+  // (WEB) switches are admin-only.
+  const showFees = isAdmin || isAccountant;
+  const showWebControls = isAdmin;
   useEffect(() => {
     if (!isAdmin || onbStep !== 4) return;
     api.get('/fees/discount-categories').then(r => setOnbDiscountCategories(Array.isArray(r.data) ? r.data : [])).catch(() => setOnbDiscountCategories([]));
@@ -676,11 +680,22 @@ const StudentsPage = () => {
     }
   };
 
-  const handleToggleAllWebLogin = async (enableAll) => {
+  // The header WEB box changes exactly the students listed on this page, and only after the admin has seen how many.
+  const [bulkWeb, setBulkWeb] = useState(null);          // { enable, ids } while the confirmation is open
+  const handleToggleAllWebLogin = (enableAll) => {
+    const ids = filteredStudents.filter(s => s.is_active !== false).map(s => s.student_id);
+    if (ids.length === 0) { toast.error('There are no students in the list to change'); return; }
+    setBulkWeb({ enable: enableAll, ids });
+  };
+  const confirmBulkWebLogin = async () => {
+    if (!bulkWeb) return;
+    const { enable, ids } = bulkWeb;
+    setBulkWeb(null);
     try {
-      await api.patch('/students/web-login/bulk', { web_login_enabled: enableAll });
-      setStudents(prev => prev.map(s => ({ ...s, web_login_enabled: enableAll })));
-      toast.success(enableAll ? 'All students enabled — visible in app and can log in' : 'All students disabled — hidden from app and cannot log in');
+      const res = await api.patch('/students/web-login/bulk', { web_login_enabled: enable, student_ids: ids });
+      const chosen = new Set(ids);
+      setStudents(prev => prev.map(s => (chosen.has(s.student_id) ? { ...s, web_login_enabled: enable } : s)));
+      toast.success(`${enable ? 'Enabled' : 'Disabled'} web login / app visibility for ${res.data?.modified ?? ids.length} of ${ids.length} listed students`);
     } catch (e) {
       toast.error(e.response?.data?.detail || 'Failed to update');
     }
@@ -813,12 +828,19 @@ const StudentsPage = () => {
     if (!editData.phone?.trim()) { toast.error('Phone is required'); return; }
     if (!tenDigits(editData.phone)) { toast.error('Phone must be exactly 10 digits'); return; }
     if (!editData.address?.trim()) { toast.error('Address is required'); return; }
+    // Email addresses are optional, but must be well-formed when provided (the student's email is their login id).
+    const validEmail = (v) => /^[A-Za-z0-9._%+'-]+@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$/.test((v || '').trim());
+    for (const [field, label] of [['email', 'Email'], ['parent_email', 'Father email'], ['mother_email', 'Mother email']]) {
+      if (editData[field]?.trim() && !validEmail(editData[field])) { toast.error(`${label} is not a valid email address`); return; }
+    }
     // Contact numbers are optional, but must be 10 digits when provided.
     for (const [field, label] of [['father_phone', 'Father phone'], ['mother_phone', 'Mother phone'], ['emergency_contact', 'Emergency contact']]) {
       if (editData[field]?.trim() && !tenDigits(editData[field])) { toast.error(`${label} must be 10 digits`); return; }
     }
     try {
-      const res = await api.put(`/students/${selectedStudent.student_id}`, editData);
+      const payload = { ...editData };
+      ['email', 'parent_email', 'mother_email'].forEach(k => { if (typeof payload[k] === 'string') payload[k] = payload[k].trim(); });
+      const res = await api.put(`/students/${selectedStudent.student_id}`, payload);
       const saved = res.data && res.data.student_id ? res.data : { ...selectedStudent, ...editData };
       // Show the change at once (list row + open student), then reload from the server in the background.
       setStudents(list => list.map(st => (st.student_id === saved.student_id ? { ...st, ...saved } : st)));
@@ -1264,7 +1286,7 @@ const StudentsPage = () => {
             <div className="overflow-x-auto">
             <Table>
               <TableHeader><TableRow>
-                <TableHead className="w-[68px] text-center">
+                {showWebControls && <TableHead className="w-[68px] text-center">
                   {(() => {
                     const active = filteredStudents.filter(s => s.is_active !== false);
                     const allEnabled = active.length > 0 && active.every(s => s.web_login_enabled === true);
@@ -1287,12 +1309,12 @@ const StudentsPage = () => {
                       </div>
                     );
                   })()}
-                </TableHead><TableHead>Admission No.</TableHead><TableHead>Name</TableHead><TableHead>Class</TableHead><TableHead className="hidden lg:table-cell">Academic Year</TableHead><TableHead className="hidden lg:table-cell">Parent</TableHead><TableHead>Fee Status</TableHead><TableHead>Status</TableHead><TableHead className="sticky right-0 bg-white text-right z-10 shadow-[-4px_0_6px_-1px_rgba(0,0,0,0.06)]">Actions</TableHead>
+                </TableHead>}<TableHead>Admission No.</TableHead><TableHead>Name</TableHead><TableHead>Class</TableHead><TableHead className="hidden lg:table-cell">Academic Year</TableHead><TableHead className="hidden lg:table-cell">Parent</TableHead>{showFees && <TableHead>Fee Status</TableHead>}<TableHead>Status</TableHead><TableHead className="sticky right-0 bg-white text-right z-10 shadow-[-4px_0_6px_-1px_rgba(0,0,0,0.06)]">Actions</TableHead>
               </TableRow></TableHeader>
               <TableBody>
                 {filteredStudents.map((student) => (
                   <TableRow key={student.student_id} data-testid={`student-row-${student.student_id}`} className={!student.is_active ? 'opacity-60 bg-slate-50' : ''}>
-                    <TableCell className="text-center">
+                    {showWebControls && <TableCell className="text-center">
                       <div className="flex justify-center">
                         <Checkbox
                           checked={student.web_login_enabled === true}
@@ -1303,7 +1325,7 @@ const StudentsPage = () => {
                           className="data-[state=checked]:bg-orange-500 data-[state=checked]:border-orange-500"
                         />
                       </div>
-                    </TableCell>
+                    </TableCell>}
                     <TableCell className="font-mono text-sm select-none" onCopy={e => e.preventDefault()} onContextMenu={e => e.preventDefault()}>{student.admission_number}</TableCell>
                     <TableCell>
                       <span className="font-medium text-foreground flex items-center gap-2">
@@ -1340,7 +1362,7 @@ const StudentsPage = () => {
                         </div>
                       )}
                     </TableCell>
-                    <TableCell>{getStatusBadge(student.fee_status)}</TableCell>
+                    {showFees && <TableCell>{getStatusBadge(student.fee_status)}</TableCell>}
                     <TableCell>
                       {student.is_active
                         ? <Badge className="bg-emerald-50 text-emerald-700 border border-emerald-200">Active</Badge>
@@ -1470,6 +1492,28 @@ const StudentsPage = () => {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Bulk WEB-login confirmation: says exactly how many students will change */}
+      <AlertDialog open={!!bulkWeb} onOpenChange={(open) => { if (!open) setBulkWeb(null); }}>
+        <AlertDialogContent data-testid="bulk-web-confirm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {bulkWeb?.enable ? 'Enable' : 'Disable'} web login for {bulkWeb?.ids.length} student{bulkWeb?.ids.length === 1 ? '' : 's'}?
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              This changes app visibility and web login for exactly the <b>{bulkWeb?.ids.length}</b> student{bulkWeb?.ids.length === 1 ? '' : 's'} listed
+              on this page. Every other student (other pages, inactive, other sessions) is left as it is.
+              {bulkWeb && !bulkWeb.enable && ' They will not be able to sign in until you enable them again.'}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter className="gap-2 sm:gap-2">
+            <Button variant="outline" onClick={() => setBulkWeb(null)} data-testid="bulk-web-cancel">Cancel</Button>
+            <Button onClick={confirmBulkWebLogin} data-testid="bulk-web-confirm-btn">
+              {bulkWeb?.enable ? 'Enable' : 'Disable'} {bulkWeb?.ids.length} student{bulkWeb?.ids.length === 1 ? '' : 's'}
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* Exit confirmation for an admission in progress */}
       <AlertDialog open={showExitConfirm} onOpenChange={setShowExitConfirm}>
@@ -2305,7 +2349,7 @@ const StudentsPage = () => {
                     </Button>
                   </p>
                 </div>
-                {getStatusBadge(selectedStudent.fee_status)}
+                {showFees && getStatusBadge(selectedStudent.fee_status)}
               </div>
               <div className="grid grid-cols-2 gap-4 text-sm">
                 <div><Label className="text-muted-foreground">Class</Label><p className="font-medium text-foreground">Class {selectedStudent.class_name} - {selectedStudent.section}{selectedStudent.stream ? ` (${selectedStudent.stream})` : ''}</p></div>
@@ -2454,7 +2498,7 @@ const StudentsPage = () => {
                   <div className="space-y-2"><Label>Father Name</Label><Input value={editData.father_name ?? editData.parent_name ?? ''} onChange={(e) => setEditData({...editData, father_name: e.target.value, parent_name: e.target.value})} data-testid="edit-father-name" /></div>
                   <div className="space-y-2"><Label>Father Phone</Label><Input inputMode="numeric" maxLength={10} value={editData.father_phone ?? editData.parent_phone ?? ''} onChange={(e) => { const v = e.target.value.replace(/\D/g, '').slice(0, 10); setEditData({...editData, father_phone: v, parent_phone: v}); }} data-testid="edit-father-phone" /></div>
                   <div className="space-y-2"><Label>Father Occupation</Label><Input value={editData.father_occupation ?? ''} onChange={(e) => setEditData({...editData, father_occupation: e.target.value})} data-testid="edit-father-occupation" /></div>
-                  <div className="space-y-2"><Label>Father Email</Label><Input value={editData.parent_email ?? ''} onChange={(e) => setEditData({...editData, parent_email: e.target.value})} data-testid="edit-parent-email" /></div>
+                  <div className="space-y-2"><Label>Father Email</Label><Input type="email" value={editData.parent_email ?? ''} onChange={(e) => setEditData({...editData, parent_email: e.target.value})} data-testid="edit-parent-email" /></div>
                 </div>
               </div>
               <div className="border-t pt-4">

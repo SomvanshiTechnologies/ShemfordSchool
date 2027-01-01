@@ -21,6 +21,9 @@ MAX_VOICE_NOTE_BYTES = 5 * 1024 * 1024  # 5 MB
 
 router = APIRouter()
 
+# Fields an edit may change. Everything else (announcement_id, created_by, academic_year, is_active, created_at ...) is ignored.
+EDITABLE_ANNOUNCEMENT_FIELDS = ("title", "content", "priority", "target_type", "target_value", "target_audiences", "voice_note_id")
+
 
 @router.post("/announcements")
 async def create_announcement(request: Request):
@@ -115,12 +118,22 @@ async def get_announcements(
 
 @router.put("/announcements/{announcement_id}")
 async def update_announcement(announcement_id: str, request: Request):
-    await require_roles(UserRole.ADMIN, UserRole.TEACHER)(request)
+    user = await require_roles(UserRole.ADMIN, UserRole.TEACHER)(request)
     body = await request.json()
 
-    await db.announcements.update_one({"announcement_id": announcement_id}, {"$set": body})
-    updated = await db.announcements.find_one({"announcement_id": announcement_id}, {"_id": 0})
-    return updated
+    existing = await db.announcements.find_one({"announcement_id": announcement_id}, {"_id": 0})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Announcement not found")
+
+    # PARTIAL update: only the fields that were actually sent, and only editable ones (not id / author / session / status).
+    # In particular the audience (target_type / target_value / target_audiences) is left exactly as it is unless the caller
+    # sends it - editing a title must never widen who can read the announcement.
+    changes = {k: body[k] for k in EDITABLE_ANNOUNCEMENT_FIELDS if k in body}
+    if changes:
+        await db.announcements.update_one({"announcement_id": announcement_id}, {"$set": changes})
+        await create_audit_log("announcement", announcement_id, "update",
+                               {k: {"old": existing.get(k), "new": v} for k, v in changes.items() if existing.get(k) != v}, user)
+    return await db.announcements.find_one({"announcement_id": announcement_id}, {"_id": 0})
 
 
 @router.delete("/announcements/{announcement_id}")

@@ -682,8 +682,10 @@ class PayrollRecord(BaseModel):
     payment_reference: Optional[str] = None  # bank transfer ref / UTR
     remarks: Optional[str] = None
 
-    # Bank snapshot (frozen at payment time for audit)
+    # Bank reference. The full account number is NOT copied here any more (it stays encrypted on the employee record);
+    # payroll keeps only the last four digits for display. `bank_account_number` is only read from older records.
     bank_account_number: Optional[str] = None
+    bank_account_last4: Optional[str] = None
     bank_ifsc: Optional[str] = None
     bank_name: Optional[str] = None
 

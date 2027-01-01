@@ -1,3 +1,4 @@
+from pymongo.collation import Collation
 from fastapi import APIRouter, HTTPException, Request
 from typing import Optional
 from datetime import datetime
@@ -5,8 +6,27 @@ import re
 
 from database import db
 from models import UserRole, ClassStructure, SHEMFORD_CLASSES, SHEMFORD_SECTIONS, CLASSES_WITH_STREAMS
-from auth_utils import get_current_user, require_roles, create_audit_log, request_session, enforce_session_scope
+from auth_utils import (get_current_user, require_roles, create_audit_log, request_session, enforce_session_scope,
+                        teacher_student_scope, strip_student_private_fields)
 from routes.fees import current_academic_year, active_session
+
+# roll numbers are stored as text; this makes "2" sort before "10" (1, 2, 3 ... 10, 11) instead of "1, 10, 11, 2"
+ROLL_COLLATION = Collation(locale="en", numericOrdering=True)
+
+
+async def _teacher_scope_condition(user: dict):
+    """None for admins; for a teacher, the condition limiting students to their own class-sections (none if they have none)."""
+    if user.get("role") != UserRole.TEACHER:
+        return None
+    return {"$or": (await teacher_student_scope(user["user_id"])) or [{"student_id": {"$in": []}}]}
+
+
+def _with_scope(query: dict, scope) -> dict:
+    return {"$and": [query, scope]} if scope else query
+
+
+async def _teacher_scoped(query: dict, user: dict) -> dict:
+    return _with_scope(query, await _teacher_scope_condition(user))
 
 router = APIRouter()
 
@@ -264,8 +284,9 @@ async def get_class_students(class_id: str, request: Request,
         if stream:
             query["stream"] = {"$regex": f"^{re.escape(stream)}$", "$options": "i"}
 
-    students = await db.students.find(query, {"_id": 0}).sort("roll_number", 1).to_list(2000)
-    return students
+    query = await _teacher_scoped(query, user)
+    students = await db.students.find(query, {"_id": 0}).sort("roll_number", 1).collation(ROLL_COLLATION).to_list(2000)
+    return [strip_student_private_fields(s, user) for s in students]
 
 
 @router.get("/classes/{class_id}/hierarchy")
@@ -282,6 +303,7 @@ async def get_class_hierarchy(class_id: str, request: Request):
     # Scope the drill-down to the session the admin is operating in.
     ay = await enforce_session_scope(user, request)
     ay_q = {"academic_year": ay} if ay else {}
+    _scope = await _teacher_scope_condition(user)      # None for admins; a teacher only gets their own class-sections
 
     result = {
         "class_id": cls["class_id"],
@@ -296,13 +318,14 @@ async def get_class_hierarchy(class_id: str, request: Request):
         for stream in cls.get("streams", []):
             stream_entry = {"stream": stream, "sections": []}
             for sec in cls.get("sections", []):
-                students = await db.students.find({
+                students = await db.students.find(_with_scope({
                     **ay_q,
                     "class_name": cls["name"],
                     "stream": {"$regex": f"^{re.escape(stream)}$", "$options": "i"},
                     "section": sec["section_name"],
                     "is_active": True,
-                }, {"_id": 0}).sort("roll_number", 1).to_list(200)
+                }, _scope), {"_id": 0}).sort("roll_number", 1).collation(ROLL_COLLATION).to_list(200)
+                students = [strip_student_private_fields(x, user) for x in students]
 
                 stream_entry["sections"].append({
                     "section_name": sec["section_name"],
@@ -315,12 +338,13 @@ async def get_class_hierarchy(class_id: str, request: Request):
             result["sections_detail"].append(stream_entry)
     else:
         for sec in cls.get("sections", []):
-            students = await db.students.find({
+            students = await db.students.find(_with_scope({
                 **ay_q,
                 "class_name": cls["name"],
                 "section": sec["section_name"],
                 "is_active": True,
-            }, {"_id": 0}).sort("roll_number", 1).to_list(200)
+            }, _scope), {"_id": 0}).sort("roll_number", 1).collation(ROLL_COLLATION).to_list(200)
+            students = [strip_student_private_fields(x, user) for x in students]
 
             result["sections_detail"].append({
                 "section_name": sec["section_name"],

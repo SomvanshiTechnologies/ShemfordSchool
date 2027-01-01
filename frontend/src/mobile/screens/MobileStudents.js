@@ -177,10 +177,15 @@ const MobileStudents = () => {
   };
 
   const handleToggleAllWebLogin = async (enableAll) => {
+    // exactly the listed (active) students, named explicitly, after the admin has seen the count
+    const ids = students.filter(s => s.is_active !== false).map(s => s.student_id);
+    if (ids.length === 0) { toast.error('There are no students in the list to change'); return; }
+    if (!window.confirm(`${enableAll ? 'Enable' : 'Restrict'} login for exactly ${ids.length} listed student${ids.length === 1 ? '' : 's'}?`)) return;
     try {
-      await api.patch('/students/web-login/bulk', { web_login_enabled: enableAll });
-      setStudents(prev => prev.map(s => ({ ...s, web_login_enabled: enableAll })));
-      toast.success(enableAll ? 'Login enabled for all students' : 'Login restricted to app for all students');
+      await api.patch('/students/web-login/bulk', { web_login_enabled: enableAll, student_ids: ids });
+      const chosen = new Set(ids);
+      setStudents(prev => prev.map(s => (chosen.has(s.student_id) ? { ...s, web_login_enabled: enableAll } : s)));
+      toast.success(enableAll ? `Login enabled for ${ids.length} listed students` : `Login restricted to app for ${ids.length} listed students`);
     } catch (e) {
       toast.error(e.response?.data?.detail || 'Failed to update');
     }

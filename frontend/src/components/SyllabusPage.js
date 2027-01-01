@@ -25,6 +25,7 @@ import {
   SelectValue,
 } from './ui/select';
 import { toast } from 'sonner';
+import { openStoredFile } from '../lib/openFile';
 import { Plus, BookOpen, Search, FileText, ExternalLink, Calendar, GraduationCap, BookMarked, ChevronDown, ChevronUp } from 'lucide-react';
 
 // Canonical class order for sorting
@@ -492,15 +493,20 @@ const SyllabusPage = () => {
             </div>
 
             {viewItem?.file_url ? (
-              <a
-                href={viewItem.file_url}
-                target="_blank"
-                rel="noopener noreferrer"
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    if (!(await openStoredFile(viewItem.file_url))) toast.error('Pop-up blocked or the link is not a valid web address');
+                  } catch (e) {
+                    toast.error(e?.response?.status === 403 ? 'You do not have access to this file' : 'Could not open the document');
+                  }
+                }}
                 className="flex items-center justify-center gap-2 w-full border border-slate-900 rounded-md py-2.5 text-sm font-medium hover:bg-slate-900 hover:text-white transition-colors"
               >
                 <ExternalLink className="h-4 w-4" />
                 Open Document
-              </a>
+              </button>
             ) : (
               <div className="rounded-md border border-dashed border-slate-200 p-4 text-center">
                 <FileText className="h-8 w-8 mx-auto mb-2 text-slate-300" />

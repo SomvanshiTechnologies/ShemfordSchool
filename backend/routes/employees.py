@@ -12,7 +12,7 @@ from models import (
 from auth_utils import (
     hash_password, require_roles, create_audit_log, get_current_user, session_window, session_window_for
 )
-from security import encrypt_bank_fields, decrypt_bank_fields, BANK_FIELDS, strip_pii_for_audit
+from security import encrypt_bank_fields, decrypt_bank_fields, BANK_FIELDS, strip_pii_for_audit, mask_account_number
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -21,6 +21,13 @@ logger = logging.getLogger(__name__)
 _IFSC_RE = re.compile(r'^[A-Z]{4}0[A-Z0-9]{6}$')
 # Bank account: 8–18 digits
 _ACCOUNT_RE = re.compile(r'^\d{8,18}$')
+
+
+def _bank_view(emp: dict, user: dict) -> dict:
+    """Only an admin sees the full bank account number; everyone else who may read employee records gets the last four digits."""
+    if user.get("role") != UserRole.ADMIN and emp.get("bank_account_number"):
+        emp["bank_account_number"] = mask_account_number(emp["bank_account_number"])
+    return emp
 
 
 def _validate_bank_fields(account: Optional[str], ifsc: Optional[str], holder: Optional[str]):
@@ -151,7 +158,7 @@ async def get_employees(
     response.headers["X-Total-Count"] = str(total)
     response.headers["X-Total-Pages"] = str(pages)
     response.headers["X-Page"] = str(page)
-    return [decrypt_bank_fields(e) for e in employees]
+    return [_bank_view(decrypt_bank_fields(e), user) for e in employees]
 
 
 @router.get("/employees/departments")
@@ -180,6 +187,7 @@ async def reset_employee_password(employee_id: str, request: Request):
         raise HTTPException(status_code=404, detail="Employee not found")
 
     new_password = body.get("password")
+    _typed = bool(new_password)            # a password the admin typed is checked; the generated default is not
     if not new_password:
         # Admin-generated passwords are the employee's ID, matching the
         # student reset which uses the admission number.
@@ -188,6 +196,11 @@ async def reset_employee_password(employee_id: str, request: Request):
         alphabet = string.ascii_letters + string.digits
         new_password = "".join(secrets.choice(alphabet) for _ in range(10))
 
+    if _typed:
+        from security import password_policy_error
+        _pw_err = password_policy_error(new_password)
+        if _pw_err:
+            raise HTTPException(status_code=400, detail=_pw_err)
     if len(new_password) < 6:
         raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
 
@@ -314,11 +327,11 @@ async def get_my_payroll(
 
 @router.get("/employees/{employee_id}")
 async def get_employee(employee_id: str, request: Request):
-    await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
+    user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
     employee = await db.employees.find_one({"employee_id": employee_id}, {"_id": 0})
     if not employee:
         raise HTTPException(status_code=404, detail="Employee not found")
-    return decrypt_bank_fields(employee)
+    return _bank_view(decrypt_bank_fields(employee), user)
 
 
 @router.put("/employees/{employee_id}")

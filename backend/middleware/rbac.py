@@ -46,7 +46,6 @@ _PUBLIC_EXACT: frozenset = frozenset({
 })
 
 _PUBLIC_PREFIXES: tuple = (
-    "/uploads/",                               # static file serving
     "/api/payments/razorpay/checkout/",        # mobile checkout HTML page
     "/api/payments/razorpay/verify-mobile",    # verify callback from mobile HTML page
 )

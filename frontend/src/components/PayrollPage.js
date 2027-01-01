@@ -46,7 +46,8 @@ const currentMonth = new Date().getMonth() + 1;
 // ─────────────────────────────────────────────────────────────────────────────
 // Admin view — generate, approve, pay, export
 // ─────────────────────────────────────────────────────────────────────────────
-export const AdminPayrollView = ({ canManage = true }) => {
+// canApprove: approving and marking paid are ADMIN-only on the server, so accountants are not shown those buttons.
+export const AdminPayrollView = ({ canManage = true, canApprove = true }) => {
   const { sessionBounds, sessionToday } = useSession();
   const [records,      setRecords]      = useState([]);
   const [loading,      setLoading]      = useState(false);
@@ -197,7 +198,7 @@ export const AdminPayrollView = ({ canManage = true }) => {
     if (!editRecord) return;
     setSavingEdit(true);
     try {
-      await api.put(`/payroll/${editRecord.payroll_id}`, {
+      await api.patch(`/payroll/${editRecord.payroll_id}`, {
         lwp_days: parseFloat(editForm.lwp_days) || 0,
         pf_deduction: parseFloat(editForm.pf_deduction) || 0,
         esi_deduction: parseFloat(editForm.esi_deduction) || 0,
@@ -378,16 +379,19 @@ export const AdminPayrollView = ({ canManage = true }) => {
                               onClick={() => openEdit(r)}>
                               <FileText className="h-3 w-3" />
                             </Button>
-                            <Button variant="ghost" size="sm" className="h-7 px-2 text-xs rounded-lg text-blue-600"
-                              onClick={() => approve(r)}
-                              disabled={actionLoading === r.payroll_id + '_approve'}>
-                              {actionLoading === r.payroll_id + '_approve'
-                                ? <Loader2 className="h-3 w-3 animate-spin" />
-                                : <CheckCircle className="h-3 w-3" />}
-                            </Button>
+                            {canApprove && (
+                              <Button variant="ghost" size="sm" className="h-7 px-2 text-xs rounded-lg text-blue-600"
+                                title="Approve"
+                                onClick={() => approve(r)}
+                                disabled={actionLoading === r.payroll_id + '_approve'}>
+                                {actionLoading === r.payroll_id + '_approve'
+                                  ? <Loader2 className="h-3 w-3 animate-spin" />
+                                  : <CheckCircle className="h-3 w-3" />}
+                              </Button>
+                            )}
                           </>
                         )}
-                        {canManage && r.status === 'approved' && (
+                        {canManage && canApprove && r.status === 'approved' && (
                           <Button variant="ghost" size="sm" className="h-7 px-2 text-xs rounded-lg text-green-600"
                             onClick={() => openPay(r)}
                             disabled={actionLoading === r.payroll_id + '_pay'}>
@@ -725,7 +729,7 @@ const PayrollPage = () => {
           </p>
         </div>
       </div>
-      {(isAdmin || isTeacher) ? <AdminPayrollView canManage={canManage} /> : <EmployeePayrollView />}
+      {(isAdmin || isTeacher) ? <AdminPayrollView canManage={canManage} canApprove={user?.role === 'admin'} /> : <EmployeePayrollView />}
     </div>
   );
 };
