@@ -7,6 +7,10 @@ import { copyText } from '../lib/clipboard';
 import { useSession } from '../contexts/SessionContext';
 import { PAYMENT_METHODS, fetchPaymentMethods } from '../lib/paymentMethods';
 import { clampISODate, todayISO } from '../lib/dateBounds';
+import { loadAdmissionProgress, saveAdmissionProgress, clearAdmissionProgress } from '../lib/admissionProgress';
+import {
+  AlertDialog, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from './ui/alert-dialog';
 
 const TopProgressBar = ({ active }) =>
   active ? (
@@ -302,7 +306,33 @@ const StudentsPage = () => {
   };
 
   // ===== ONBOARDING WIZARD =====
+  // An admission in progress is remembered (per user, in this browser) so closing the window by mistake or refreshing
+  // the page never loses it. It is cleared only when the admission completes or the user discards it.
+  const [showExitConfirm, setShowExitConfirm] = useState(false);
+  const userId = user?.user_id;
+  const onbHasProgress = !onbResult && (!!onbId || ['first_name', 'last_name', 'phone', 'address', 'date_of_birth', 'parent_name', 'parent_phone']
+    .some(k => String(onbData[k] || '').trim() !== ''));
+
+  // Put a saved application back into the form: its details, class, documents and the step to continue from.
+  const applyOnbApplication = (app, wantedStep) => {
+    const personal = Object.keys(onbData).reduce((o, k) => (app[k] !== undefined && app[k] !== null ? { ...o, [k]: app[k] } : o), {});
+    setOnbId(app.onboarding_id);
+    setOnbData(d => ({ ...d, ...personal }));
+    const classChosen = !!app.class_name && app.status !== 'draft';
+    if (classChosen) {
+      setOnbClassData({ class_name: app.class_name, section: app.section || '', stream: app.stream || '' });
+      setOnbFeeData(app);
+    }
+    const docs = {};
+    (app.documents || []).forEach(dc => { docs[dc.document_type] = { file_name: dc.file_name, file_url: dc.file_url, uploaded: true }; });
+    setOnbDocuments(docs);
+    setOnbMonths(null);
+    setOnbStep(wantedStep === 1 ? 1 : classChosen ? Math.min(Math.max(wantedStep || 3, 3), 4) : Math.min(wantedStep || 2, 2) || 2);
+  };
+
   const resetOnboarding = () => {
+    clearAdmissionProgress(userId);
+    onbRestorePending.current = false;
     setOnbStep(1);
     setOnbMonthOptions([]);
     setOnbMonths(null);
@@ -330,6 +360,100 @@ const StudentsPage = () => {
     setOnbPaymentLoading(false);
     setShowOnboarding(false);
   };
+
+  // Closing: outside clicks never close the window. The X / Esc ask first when there is something to lose.
+  const requestCloseOnboarding = () => {
+    if (onbHasProgress) setShowExitConfirm(true);
+    else resetOnboarding();
+  };
+  const exitOnboarding = () => {            // hide the window, keep the progress (it is restored next time)
+    setShowExitConfirm(false);
+    // (while a restore is still pending the saved copy already holds the server draft id and step: leave it alone)
+    if (!onbRestorePending.current) {
+      saveAdmissionProgress(userId, { onbId, step: onbStep, data: onbData, classData: onbClassData, admissionDate: onbAdmissionDate, admNo: onbAdmNo, open: false });
+    }
+    setShowOnboarding(false);
+  };
+  const discardOnboarding = async () => {   // the explicit "throw this admission away"
+    setShowExitConfirm(false);
+    const draftId = onbId || loadAdmissionProgress(userId)?.onbId;   // a pending restore still knows its server draft
+    if (draftId) { try { await api.post(`/onboarding/${draftId}/cancel`); } catch { /* the local copy is cleared anyway */ } }
+    resetOnboarding();
+    toast.success('Admission discarded');
+  };
+  const openAdmission = () => {             // New Admission: carry on with one in progress, otherwise start clean
+    if (!onbHasProgress) resetOnboarding();
+    setShowOnboarding(true);
+  };
+
+  // Remember the admission while it is being filled in
+  // (skipped while a saved admission is waiting to be re-attached to its server draft - see restoreSavedAdmission)
+  useEffect(() => {
+    if (!userId || onbResult) return;
+    if (!onbHasProgress) return;
+    if (onbRestorePending.current) return;
+    saveAdmissionProgress(userId, { onbId, step: onbStep, data: onbData, classData: onbClassData, admissionDate: onbAdmissionDate, admNo: onbAdmNo, open: showOnboarding });
+  }, [userId, onbResult, onbHasProgress, onbId, onbStep, onbData, onbClassData, onbAdmissionDate, onbAdmNo, showOnboarding]);
+  // A finished admission is forgotten
+  useEffect(() => { if (onbResult && userId) clearAdmissionProgress(userId); }, [onbResult, userId]);
+
+  // After a page refresh: put the admission back (and reopen the window if it was open).
+  // The saved copy is discarded ONLY when the server confirms the draft is gone (404) or already completed/rejected.
+  // A temporary network or server failure keeps it, so it can be retried.
+  const onbRestored = useRef(false);
+  const onbRestorePending = useRef(false);      // true while a saved admission could not be re-attached to its server draft
+  const restoreSavedAdmission = async (forceOpen = false) => {
+    const saved = loadAdmissionProgress(userId);
+    if (!saved) return;
+    // Until the server draft is re-attached, the saved copy must not be overwritten by the half-restored form (it holds
+    // the draft id and the step). This is set BEFORE anything else so the save effect cannot race ahead of it.
+    if (saved.onbId) onbRestorePending.current = true;
+    // what was typed is applied first; the server draft's details win only when they are newer (see below)
+    setOnbData(d => ({ ...d, ...(saved.data || {}) }));
+    if (saved.admissionDate) setOnbAdmissionDate(saved.admissionDate);
+    if (saved.admNo) setOnbAdmNo(saved.admNo);
+    if (!saved.onbId) { setOnbStep(1); if (saved.open || forceOpen) setShowOnboarding(true); return; }
+    try {
+      const res = await api.get(`/onboarding/${saved.onbId}`);
+      if (['completed', 'rejected'].includes(res.data.status)) { clearAdmissionProgress(userId); resetOnboarding(); return; }
+      applyOnbApplication(res.data, saved.step);
+      // typed details saved in this browser after the draft's last server update are the latest: keep them
+      const serverTime = Date.parse(res.data.details_updated_at || res.data.created_at || '') || 0;
+      if ((saved.savedAt || 0) > serverTime) setOnbData(d => ({ ...d, ...(saved.data || {}) }));
+      onbRestorePending.current = false;
+      if (saved.open || forceOpen) setShowOnboarding(true);
+    } catch (err) {
+      if (err?.response?.status === 404) {
+        // the server says this draft does not exist any more: start clean
+        clearAdmissionProgress(userId);
+        resetOnboarding();
+        return;
+      }
+      // not a "draft is gone" answer: keep everything the user typed and leave the saved copy untouched
+      onbRestorePending.current = true;
+      if (saved.open || forceOpen) setShowOnboarding(true);
+      // 401/403: the session is not valid (signed out / expired) - the sign-in screen takes over and the saved copy
+      // is restored after the next sign-in, so there is nothing to tell the user here.
+      const status = err?.response?.status;
+      if (status === 401 || status === 403) return;
+      // Otherwise the server did not answer (down, or a 5xx). When the server is down the app also drops the session
+      // and shows the sign-in screen within a moment; only tell the user if they are still signed in a moment later,
+      // so the message never appears on the sign-in page.
+      setTimeout(() => {
+        if (!localStorage.getItem('auth_token')) return;
+        toast.error('Could not restore your admission from the server just now. Your details are kept.', {
+          action: { label: 'Retry', onClick: () => restoreSavedAdmission(true) },
+          duration: 15000,
+        });
+      }, 2500);
+    }
+  };
+  useEffect(() => {
+    if (!userId || onbRestored.current) return;
+    onbRestored.current = true;
+    restoreSavedAdmission();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId]);
 
   const handleOnbStep1 = async () => {
     // Validate all required fields client-side
@@ -364,9 +488,18 @@ const StudentsPage = () => {
         if (!payload[k]) delete payload[k];
       });
       const res = await api.post('/onboarding/start', payload);
-      setOnbId(res.data.onboarding_id);
       setOnbErrors({});
-      setOnbStep(2);
+      onbRestorePending.current = false;
+      if (res.data.resumed) {
+        // this admin already started this student: carry on from the saved draft (details, class, documents, step)
+        let app = res.data;
+        try { app = (await api.get(`/onboarding/${res.data.onboarding_id}`)).data; } catch { /* the start response is enough */ }
+        applyOnbApplication(app, app.status === 'draft' ? 2 : 3);
+        toast.success('You had already started this admission - resuming it');
+      } else {
+        setOnbId(res.data.onboarding_id);
+        setOnbStep(2);
+      }
     } catch (err) {
       const detail = err.response?.data?.detail;
       if (detail?.validation_errors) {
@@ -1061,7 +1194,7 @@ const StudentsPage = () => {
             )}
             {/* ── End CSV Import Wizard ──────────────────────────────────── */}
 
-            <Button data-testid="onboard-student-btn" onClick={() => { resetOnboarding(); setShowOnboarding(true); }}>
+            <Button data-testid="onboard-student-btn" onClick={openAdmission}>
               <Plus className="h-4 w-4 mr-2" />New Admission
             </Button>
           </div>
@@ -1125,7 +1258,7 @@ const StudentsPage = () => {
           ) : filteredStudents.length === 0 ? (
             <div className="flex flex-col items-center justify-center h-64 text-muted-foreground">
               <GraduationCap className="h-12 w-12 mb-4" /><p>No students found</p>
-              {(isAdmin || isAccountant) && <Button variant="link" onClick={() => { resetOnboarding(); setShowOnboarding(true); }}>Start new admission</Button>}
+              {(isAdmin || isAccountant) && <Button variant="link" onClick={openAdmission}>Start new admission</Button>}
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -1338,9 +1471,30 @@ const StudentsPage = () => {
         </DialogContent>
       </Dialog>
 
+      {/* Exit confirmation for an admission in progress */}
+      <AlertDialog open={showExitConfirm} onOpenChange={setShowExitConfirm}>
+        <AlertDialogContent data-testid="admission-exit-confirm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>You have an admission in progress</AlertDialogTitle>
+            <AlertDialogDescription>
+              You have an admission in progress. Are you sure you want to exit? Your progress is saved - New Admission picks it up where you left off.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter className="gap-2 sm:gap-2">
+            <Button variant="ghost" className="text-red-600 hover:text-red-700 sm:mr-auto" onClick={discardOnboarding} data-testid="admission-discard">Discard admission</Button>
+            <Button variant="outline" onClick={exitOnboarding} data-testid="admission-exit">Exit</Button>
+            <Button onClick={() => setShowExitConfirm(false)} data-testid="admission-continue">Continue admission</Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       {/* ===== ONBOARDING WIZARD ===== */}
-      <Dialog open={showOnboarding} onOpenChange={(v) => { if (!v) resetOnboarding(); }}>
-        <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
+      <Dialog open={showOnboarding} onOpenChange={(v) => { if (!v) requestCloseOnboarding(); }}>
+        <DialogContent
+          className="max-w-2xl max-h-[90vh] overflow-y-auto"
+          onPointerDownOutside={(e) => e.preventDefault()}
+          onInteractOutside={(e) => e.preventDefault()}
+          onEscapeKeyDown={(e) => { e.preventDefault(); requestCloseOnboarding(); }}>
           <DialogHeader>
             <DialogTitle>New Student Admission</DialogTitle>
             <DialogDescription>Complete all steps to onboard a new student</DialogDescription>

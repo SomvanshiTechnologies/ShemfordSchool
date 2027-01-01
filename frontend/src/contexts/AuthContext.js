@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
 import { clearAllCache } from '../lib/pageCache';
+import { clearAllAdmissionProgress } from '../lib/admissionProgress';
 import { warmCacheAfterLogin } from '../lib/prefetch';
 
 // Persisted identity (Skillora-style): the last authenticated user object is
@@ -149,6 +150,7 @@ export const AuthProvider = ({ children }) => {
     localStorage.removeItem('refresh_token');
     storeUser(null);
     clearAllCache();
+    clearAllAdmissionProgress();   // an admission in progress (child's details) must not outlive the session
     setToken(null);
     setUser(null);
   };

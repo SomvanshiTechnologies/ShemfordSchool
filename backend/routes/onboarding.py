@@ -104,6 +104,7 @@ async def start_onboarding(request: Request):
 
     # Duplicate check in existing students and onboarding applications
     # Run both queries in parallel for better performance
+    resume_app = None
     if body.get("date_of_birth"):
         import asyncio
         existing_student, existing_onb = await asyncio.gather(
@@ -127,10 +128,16 @@ async def start_onboarding(request: Request):
                        f"(Admission: {existing_student['admission_number']})"
             )
         if existing_onb:
-            raise HTTPException(
-                status_code=400,
-                detail="An active onboarding application already exists for this student"
-            )
+            # The admin who started this admission may pick it up again (e.g. the window was closed or the page
+            # refreshed): the saved draft is resumed (after the details below are validated) instead of creating a
+            # second record. Anyone else is still refused.
+            if existing_onb.get("created_by") == user["user_id"]:
+                resume_app = existing_onb
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="An active onboarding application already exists for this student (started by another user)"
+                )
 
     # Sibling check: if sibling_student_id provided, verify it exists
     is_sibling = body.get("is_sibling", False)
@@ -157,11 +164,55 @@ async def start_onboarding(request: Request):
     app_dict = app_obj.model_dump()
     app_dict["created_at"] = app_dict["created_at"].isoformat()
 
+    if resume_app:
+        # Resuming your own draft: whatever was typed this time is the latest information, so it is saved into the
+        # existing draft (whether or not the class was already chosen). No second record is created, and the name /
+        # date of birth that identify the student are unchanged (they matched).
+        editable = ("gender", "phone", "address", "email", "parent_name", "parent_phone", "parent_email",
+                    "mother_name", "mother_phone", "mother_email")
+        changes = {k: app_dict[k] for k in editable if k in body}
+        if "is_sibling" in body:
+            changes["is_sibling"] = is_sibling
+            changes["sibling_student_id"] = sibling_student_id
+        changes["details_updated_at"] = datetime.now(timezone.utc).isoformat()
+        await db.onboarding.update_one({"onboarding_id": resume_app["onboarding_id"]}, {"$set": changes})
+        await create_audit_log("onboarding", resume_app["onboarding_id"], "resume",
+                               {"fields": sorted(k for k in changes if k != "details_updated_at")}, user)
+        fresh = await db.onboarding.find_one({"onboarding_id": resume_app["onboarding_id"]}, {"_id": 0})
+        fresh["resumed"] = True
+        return fresh
+
     await db.onboarding.insert_one(app_dict)
     app_dict.pop("_id", None)
 
     await create_audit_log("onboarding", app_obj.onboarding_id, "create", {}, user)
     return app_dict
+
+
+@router.post("/onboarding/{onboarding_id}/cancel")
+async def cancel_onboarding(onboarding_id: str, request: Request):
+    """Throw away an admission that has not been completed (the "Discard admission" choice). Only the user who started
+    it, or an admin, can do this. The record is kept and marked rejected - nothing is deleted - which frees the
+    student to be admitted again."""
+    user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
+    app = await db.onboarding.find_one({"onboarding_id": onboarding_id}, {"_id": 0})
+    if not app:
+        raise HTTPException(status_code=404, detail="Application not found")
+    if app.get("status") == "completed":
+        raise HTTPException(status_code=400, detail="This admission is already completed and cannot be discarded.")
+    if app.get("status") == "rejected":
+        return {"message": "Already discarded"}
+    if user["role"] != UserRole.ADMIN and app.get("created_by") != user["user_id"]:
+        raise HTTPException(status_code=403, detail="Only the user who started this admission (or an admin) can discard it.")
+    if app.get("admission_fee_paid") or app.get("admission_fee_payment_id") or app.get("admission_fee_receipt"):
+        raise HTTPException(status_code=409, detail="The admission fee has already been paid"
+                            f"{' (receipt ' + app['admission_fee_receipt'] + ')' if app.get('admission_fee_receipt') else ''}"
+                            ", so this admission cannot be discarded. Complete it instead.")
+    await db.onboarding.update_one({"onboarding_id": onboarding_id}, {"$set": {
+        "status": "rejected", "rejection_reason": "Discarded by user",
+        "rejected_at": datetime.now(timezone.utc).isoformat(), "rejected_by": user["user_id"]}})
+    await create_audit_log("onboarding", onboarding_id, "discard", {}, user)
+    return {"message": "Admission discarded"}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
