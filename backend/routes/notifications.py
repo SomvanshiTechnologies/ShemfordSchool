@@ -102,6 +102,25 @@ async def send_fee_reminders(request: Request):
     }
 
 
+def announcement_parent_email_query(announcement: dict):
+    """Which students' parents an announcement e-mail goes to - the same people the announcement is for: the class AND its section
+    (when one is set), and only when parents are among its audience. None = this announcement is not for parents at all."""
+    audiences = announcement.get("target_audiences") or []
+    kind = announcement.get("target_type")
+    if audiences and "parent" not in audiences:
+        return None
+    if kind not in ("all", "class", "section", "parent", "audience", "student"):
+        return None                         # teacher / department / one person
+    query = {"is_active": True}
+    if kind == "class":
+        query["class_name"] = announcement.get("target_value")
+        if announcement.get("target_section"):
+            query["section"] = announcement["target_section"]
+    elif kind == "section":
+        query["section"] = announcement.get("target_value")
+    return query
+
+
 @router.post("/notifications/send-announcement-email")
 async def send_announcement_notification(request: Request):
     await require_roles(UserRole.ADMIN, UserRole.TEACHER)(request)
@@ -113,11 +132,9 @@ async def send_announcement_notification(request: Request):
     if not announcement:
         raise HTTPException(status_code=404, detail="Announcement not found")
 
-    query = {"is_active": True}
-    if announcement["target_type"] == "class":
-        query["class_name"] = announcement["target_value"]
-    elif announcement["target_type"] == "section":
-        query["section"] = announcement["target_value"]
+    query = announcement_parent_email_query(announcement)
+    if query is None:                       # aimed at teachers, a department or one person: not for parents
+        return {"sent": 0, "total_students": 0}
 
     students = await db.students.find(query, {"_id": 0}).to_list(2000)
 

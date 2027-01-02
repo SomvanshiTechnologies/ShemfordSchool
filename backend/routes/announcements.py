@@ -88,8 +88,8 @@ async def _audience_query(user: dict) -> dict:
         or_clauses = [
             {"target_type": "all"},
             {"target_type": "teacher"},
-            {"target_audiences": "teacher"},
-            {"target_audiences": "employee"},
+            {"target_audiences": "teacher", "target_type": {"$ne": "department"}},
+            {"target_audiences": "employee", "target_type": {"$ne": "department"}},
             {"target_type": "user", "target_value": user["user_id"]},
         ]
         if user_dept:
@@ -100,7 +100,7 @@ async def _audience_query(user: dict) -> dict:
         user_dept = emp.get("department") if emp else None
         or_clauses = [
             {"target_type": "all"},
-            {"target_audiences": "employee"},
+            {"target_audiences": "employee", "target_type": {"$ne": "department"}},
             {"target_type": "user", "target_value": user["user_id"]},
         ]
         if user_dept:
@@ -362,6 +362,9 @@ async def remove_attachment(announcement_id: str, file_id: str, request: Request
 
 async def _attachment_for(announcement_id: str, file_id: str, request: Request):
     user = await get_current_user(request)
+    gone = await db.announcements.find_one({"announcement_id": announcement_id}, {"_id": 0, "is_active": 1})
+    if not gone or not gone.get("is_active", True):
+        raise HTTPException(status_code=404, detail="This announcement is no longer available (it was deleted).")
     if not await can_see_announcement(user, announcement_id):
         raise HTTPException(status_code=403, detail="You do not have access to this file.")
     ann = await db.announcements.find_one({"announcement_id": announcement_id}, {"_id": 0, "attachments": 1})
