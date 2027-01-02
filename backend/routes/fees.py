@@ -1214,16 +1214,56 @@ async def generate_student_ledger(student_id: str, request: Request):
 
 # ─── Admission Fee Collection ─────────────────────────────────────────────────
 
+NO_PENDING_ADMISSION_FEES = "No pending admission fees found"
+
+
+class _FeesAlreadyTaken(Exception):
+    """Raised inside the payment transaction when an entry was changed by another request after this one read it."""
+
+
+async def _note_admission_payment_failure(student_id, reason):
+    """Remember on the admission that its payment was refused and why (so the screen and the Unpaid Admission Payments report can show
+    it). Only the onboarding record is touched - no payment or ledger entry is ever written here."""
+    if not student_id:
+        return
+    await db.onboarding.update_many(
+        {"student_id": student_id},
+        {"$set": {"admission_payment_status": "failed", "admission_payment_error": str(reason)[:500],
+                  "admission_payment_failed_at": datetime.now(timezone.utc).isoformat()},
+         "$inc": {"admission_payment_attempts": 1}})
+
+
+async def _sync_admission_payment_status(student_id):
+    """After a payment made from the Fees page: once no one-time / yearly fee is owing any more, an admission still marked pending /
+    failed / partial becomes paid. Admissions from before this status existed (no status at all) are left exactly as they were."""
+    if await db.student_ledger.count_documents({"student_id": student_id, "fee_type": {"$in": ["one_time", "yearly"]},
+                                                "status": {"$in": ["pending", "overdue"]}}) == 0:
+        await db.onboarding.update_many(
+            {"student_id": student_id, "status": "completed", "admission_payment_status": {"$in": ["pending", "failed", "partial"]}},
+            {"$set": {"admission_payment_status": "paid", "admission_payment_error": None}})
+
+
 @router.post("/fees/admission-payment")
 async def record_admission_payment(request: Request):
     """
     Record the admission-time payment:
     one-time fees + yearly fees + 1st month tuition.
     Marks those ledger entries as paid and generates a receipt.
+    A refused payment (duplicate reference, bad amount, ...) is noted on the admission as Payment Failed with the reason, and the
+    same call can simply be made again once it is corrected: only entries still unpaid are picked up, so nothing is collected twice.
     """
     user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
     body = await request.json()
+    try:
+        return await _record_admission_payment(user, body)
+    except HTTPException as e:
+        # "nothing left to pay" is not a failure (the fees are already paid); a missing student has no admission to note it on
+        if e.status_code in (400, 409, 422) and e.detail != NO_PENDING_ADMISSION_FEES:
+            await _note_admission_payment_failure(body.get("student_id"), e.detail)
+        raise
 
+
+async def _record_admission_payment(user: dict, body: dict):
     student_id = body.get("student_id")
     payment_method = body.get("payment_method", "cash")
     transaction_id = body.get("transaction_id")
@@ -1244,6 +1284,7 @@ async def record_admission_payment(request: Request):
 
     pending_entries = await db.student_ledger.find({
         "student_id": student_id,
+        "academic_year": academic_year,          # this admission's session only
         "status": {"$in": ["pending", "overdue"]},
         "fee_type": {"$in": ["one_time", "yearly"]}
     }, {"_id": 0}).to_list(100)
@@ -1256,16 +1297,17 @@ async def record_admission_payment(request: Request):
         "student_id": student_id,
         "fee_component": {"$in": ["tuition", "e_learning"]},
         "month": {"$in": months_sel},
+        "academic_year": academic_year,
         "status": {"$in": ["pending", "overdue"]},      # an earlier month is already past its due date
     }, {"_id": 0}).to_list(200)
     pending_entries.extend(monthly)
 
     if not pending_entries:
-        raise HTTPException(status_code=400, detail="No pending admission fees found")
+        raise HTTPException(status_code=400, detail=NO_PENDING_ADMISSION_FEES)
 
     # Oldest-first, so a partial amount clears the earliest dues first.
     pending_entries.sort(key=lambda e: (e.get("due_date") or "", e.get("fee_type") or ""))
-    total_amount = round(sum(e["net_amount"] for e in pending_entries), 2)
+    total_amount = round(sum(float(e["net_amount"]) - float(e.get("amount_paid") or 0) for e in pending_entries), 2)
 
     # Optional partial collection: an `amount` smaller than the full admission
     # total is spread across the pending entries oldest-first — fully-covered
@@ -1290,7 +1332,7 @@ async def record_admission_payment(request: Request):
     # Monthly fees (the first month's tuition / e-learning) cannot be part-paid: refuse before anything is written.
     left = collect_total
     for e in pending_entries:
-        due_here = float(e["net_amount"])
+        due_here = round(float(e["net_amount"]) - float(e.get("amount_paid") or 0), 2)
         take = round(min(left, due_here), 2) if left > 0.005 else 0.0
         err = _monthly_part_payment_error(e, take, due_here)
         if err:
@@ -1363,9 +1405,11 @@ async def record_admission_payment(request: Request):
                 detail=f"Split payment total ({split_total}) does not match collected amount ({collect_total})")
         pay_dict["split_payments"] = {k: float(v) for k, v in split_payments.items() if float(v) > 0}
 
+    paid_before = {e["ledger_id"]: float(e.get("amount_paid") or 0) for e in covered_entries}
     ledger_updates = [
         UpdateOne(
-            {"ledger_id": lid},
+            {"ledger_id": lid, "status": {"$in": ["pending", "overdue"]},
+             "amount_paid": ({"$in": [0, 0.0, None]} if paid_before.get(lid, 0) <= 0 else paid_before[lid])},
             {
                 "$set": {**doc, "payment_id": payment.payment_id},
                 "$push": {"payment_allocations": {"payment_id": payment.payment_id, "amount": pay_here}},
@@ -1373,21 +1417,37 @@ async def record_admission_payment(request: Request):
         )
         for lid, doc, pay_here in pending_updates
     ]
+    taken_msg = ("These admission fees were just paid by another request. Nothing was collected twice - refresh the student's fees "
+                 "to see the payment that was recorded.")
 
     try:
         async with await mongo_client.start_session() as session:
             async with session.start_transaction():
                 await db.fee_payments.insert_one(pay_dict, session=session)
-                await db.student_ledger.bulk_write(ledger_updates, session=session)
+                res = await db.student_ledger.bulk_write(ledger_updates, session=session)
+                if res.matched_count != len(ledger_updates):
+                    raise _FeesAlreadyTaken()              # leaves the block, which aborts the transaction
     except DuplicateKeyError:
-        raise _duplicate_transaction_error(transaction_id)
+        raise await _duplicate_transaction_error_for(transaction_id)
+    except _FeesAlreadyTaken:
+        raise HTTPException(status_code=409, detail=taken_msg)
     except Exception:
         # Replica set not available (standalone dev instance) — fall back to non-atomic
         try:
             await db.fee_payments.insert_one(pay_dict)
         except DuplicateKeyError:
-            raise _duplicate_transaction_error(transaction_id)
-        await db.student_ledger.bulk_write(ledger_updates)
+            raise await _duplicate_transaction_error_for(transaction_id)
+        res = await db.student_ledger.bulk_write(ledger_updates)
+        if res.matched_count != len(ledger_updates):
+            # some entries had already been paid by someone else: take back only the payment record THIS call just wrote
+            await db.fee_payments.delete_one({"payment_id": payment.payment_id})
+            keys = ("status", "amount_paid", "remaining_balance", "paid_date", "receipt_number", "payment_id")
+            for e in covered_entries:           # put back exactly what this call had changed (only entries carrying this payment)
+                await db.student_ledger.update_one(
+                    {"ledger_id": e["ledger_id"], "payment_id": payment.payment_id},
+                    {"$set": {k: e[k] for k in keys if k in e}, "$unset": {k: "" for k in keys if k not in e},
+                     "$pull": {"payment_allocations": {"payment_id": payment.payment_id}}})
+            raise HTTPException(status_code=409, detail=taken_msg)
 
     # Update onboarding record if exists. Only flag as fully paid when the whole
     # admission total was collected (partial collections leave a balance due).
@@ -1397,7 +1457,9 @@ async def record_admission_payment(request: Request):
             "admission_fee_paid": not is_partial,
             "admission_fee_receipt": receipt_number,
             "admission_fee_payment_id": payment.payment_id,
-        }}
+            "admission_payment_status": "partial" if is_partial else "paid",
+            "admission_payment_error": None,
+        }, "$inc": {"admission_payment_attempts": 1}}
     )
 
     await refresh_overdue_for_student(student_id)
@@ -1772,16 +1834,17 @@ async def pay_fee(request: Request):
                 await db.fee_payments.insert_one(pay_dict, session=session)
                 await db.student_ledger.bulk_write(ledger_updates, session=session)
     except DuplicateKeyError:
-        raise _duplicate_transaction_error(transaction_id)
+        raise await _duplicate_transaction_error_for(transaction_id)
     except Exception:
         # Replica set not available (standalone dev instance) — fall back to non-atomic
         try:
             await db.fee_payments.insert_one(pay_dict)
         except DuplicateKeyError:
-            raise _duplicate_transaction_error(transaction_id)
+            raise await _duplicate_transaction_error_for(transaction_id)
         await db.student_ledger.bulk_write(ledger_updates)
 
     await refresh_overdue_for_student(student_id)
+    await _sync_admission_payment_status(student_id)
     await create_audit_log("fee_payment", payment.payment_id, "pay", {
         "student_id": student_id, "amount": total, "method": payment_method
     }, user)
@@ -2630,6 +2693,36 @@ def _duplicate_transaction_error(transaction_id) -> HTTPException:
         detail=f"Transaction / reference ID '{transaction_id}' is already recorded on another payment. "
                "No payment was created. Check the reference, or leave it blank for cash.",
     )
+
+
+async def _duplicate_transaction_error_for(transaction_id) -> HTTPException:
+    """The duplicate-reference 409, naming the receipt and student that already hold the reference so the person can see whether it
+    was typed twice, or belongs to someone else. The refusal itself is unchanged."""
+    owner = await db.fee_payments.find_one({"transaction_id": transaction_id}, {"_id": 0, "receipt_number": 1, "student_id": 1})
+    who = ""
+    if owner:
+        st = await db.students.find_one({"student_id": owner.get("student_id")}, {"_id": 0, "first_name": 1, "last_name": 1, "admission_number": 1}) or {}
+        name = f"{st.get('first_name', '')} {st.get('last_name', '')}".strip()
+        who = f" (receipt {owner.get('receipt_number') or '-'}" + (f", {name} - {st.get('admission_number', '')}" if name else "") + ")"
+    return HTTPException(
+        status_code=409,
+        detail=f"Transaction / reference ID '{transaction_id}' is already recorded on another payment{who}. "
+               "No payment was created. Check the reference, or leave it blank for cash.")
+
+
+@router.get("/fees/check-transaction")
+async def check_transaction(request: Request, transaction_id: str = ""):
+    """Is this transaction / reference ID already on a payment? Lets the admission screen warn BEFORE a student is created."""
+    await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
+    tid = (transaction_id or "").strip()
+    if not tid:
+        return {"exists": False}
+    owner = await db.fee_payments.find_one({"transaction_id": tid}, {"_id": 0, "receipt_number": 1, "student_id": 1})
+    if not owner:
+        return {"exists": False}
+    st = await db.students.find_one({"student_id": owner.get("student_id")}, {"_id": 0, "first_name": 1, "last_name": 1, "admission_number": 1}) or {}
+    return {"exists": True, "receipt_number": owner.get("receipt_number"),
+            "student_name": f"{st.get('first_name', '')} {st.get('last_name', '')}".strip(), "admission_number": st.get("admission_number")}
 
 
 def _split_parts(split) -> list:
@@ -3566,16 +3659,26 @@ async def _collect_report_rows(
                 "fee_types":        cat,
                 "payments_count":   0,
                 "collected_by_ids": set(),
+                "receipts": set(), "modes": set(), "txns": set(),      # what the payments behind this line were paid with
                 "total_collected":  0.0,
                 "last_payment_date": None,
                 "due_date":         None,
             })
 
+        def _note(row):
+            row["collected_by_ids"].add(p.get("collected_by"))
+            if p.get("receipt_number"):
+                row["receipts"].add(p["receipt_number"])
+            if p.get("payment_method"):
+                row["modes"].add(_payment_mode_label(p.get("payment_method")))
+            if p.get("transaction_id"):
+                row["txns"].add(str(p["transaction_id"]))
+
         if linked:
             for e in linked:
                 cat = _category(e)
                 row = _ensure(cat)
-                row["collected_by_ids"].add(p.get("collected_by"))
+                _note(row)
                 row["total_collected"] += _collected_by_payment(e, p.get("payment_id"))
                 row["payments_count"] += 1
                 d = e.get("due_date")
@@ -3586,7 +3689,7 @@ async def _collect_report_rows(
         else:
             # Payment with no linked ledger entries — bucket under "Fees".
             row = _ensure("Fees")
-            row["collected_by_ids"].add(p.get("collected_by"))
+            _note(row)
             row["total_collected"] += float(p.get("amount", 0))
             row["payments_count"] += 1
             if pd and (row["last_payment_date"] is None or pd > row["last_payment_date"]):
@@ -3597,6 +3700,9 @@ async def _collect_report_rows(
     for row in per_row.values():
         row["total_collected"] = round(row["total_collected"], 2)
         row["collected_by"] = ", ".join(sorted({who.get(i, i or "") for i in row.pop("collected_by_ids") if i}))
+        row["receipt_numbers"] = ", ".join(sorted(row.pop("receipts")))
+        row["payment_modes"] = ", ".join(sorted(row.pop("modes")))
+        row["transaction_ids"] = ", ".join(sorted(row.pop("txns")))
         rows.append(row)
     rows.sort(key=lambda r: (r["student_name"], r["fee_types"]))
     return rows
@@ -3801,6 +3907,9 @@ COLLECTION_EXPORT_COLUMNS = [
     ("Due Date",         "due_date",          _fmt_date,       "C"),
     ("Last Payment",     "last_payment_date", _fmt_date,       "C"),
     ("Collected By",     "collected_by",      _fmt_str,        "L"),
+    ("Receipt No",       "receipt_numbers",   _fmt_str,        "L"),
+    ("Mode",             "payment_modes",     _fmt_str,        "L"),
+    ("Transaction ID",   "transaction_ids",   _fmt_str,        "L"),
     ("Total Paid (Rs.)", "total_collected",   _fmt_inr,        "R"),
 ]
 

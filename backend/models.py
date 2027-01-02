@@ -794,6 +794,10 @@ class OnboardingApplication(BaseModel):
     admission_fee_paid: bool = False
     admission_fee_receipt: Optional[str] = None
     admission_fee_payment_id: Optional[str] = None
+    admission_payment_status: Optional[str] = None      # pending | failed | partial | paid (None on older admissions)
+    admission_payment_error: Optional[str] = None
+    admission_payment_failed_at: Optional[str] = None
+    admission_payment_attempts: int = 0
     # Completion
     admin_override: bool = False
     created_by: Optional[str] = None

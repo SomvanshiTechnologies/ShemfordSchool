@@ -772,12 +772,79 @@ PAYMENT_COLUMNS = [
     ("Collect By", "collect_by", _S, "L"), ("Payment Mode", "payment_mode", _S, "L"), ("Paid Amount (Rs.)", "paid_amount", _I, "R"),
     ("Discount (Rs.)", "discount", _I, "R"), ("Fine (Rs.)", "fine", _I, "R"), ("Total (Rs.)", "total", _I, "R"),
 ]
+UNPAID_ADMISSION_COLUMNS = [
+    ("Admission Date", "admission_date", _D, "C"), ("Admission No.", "admission_number", _S, "L"), ("Student Name", "student_name", _S, "L"),
+    ("Class", "class_section", _S, "L"), ("Parent Mobile", "mobile", _S, "L"), ("Payment Status", "payment_status", _S, "C"),
+    ("Outstanding (Rs.)", "outstanding", _I, "R"), ("Attempts", "attempts", _S, "C"), ("Reason", "reason", _S, "L"), ("Admitted By", "admitted_by", _S, "L"),
+]
 PAYROLL_COLUMNS = [
     ("Month", "month", _S, "C"), ("Employee", "employee_name", _S, "L"), ("Designation", "designation", _S, "L"),
     ("Gross (Rs.)", "gross", _I, "R"), ("LWP (Rs.)", "lwp", _I, "R"), ("PF (Rs.)", "pf", _I, "R"),
     ("ESI (Rs.)", "esi", _I, "R"), ("TDS (Rs.)", "tds", _I, "R"), ("Other (Rs.)", "other", _I, "R"),
     ("Net Pay (Rs.)", "net", _I, "R"), ("Status", "status", _S, "C"), ("Paid On", "paid_on", _D, "C"),
 ]
+
+
+async def _unpaid_admission_rows(duration="all_time", start_date=None, end_date=None, class_name=None, section=None,
+                                 academic_year=None, student_id=None, student_status="active", **_i) -> list:
+    """Completed admissions whose admission-time fees (registration, admission, caution deposit, annual, ...) are still owing, so
+    admissions where the payment failed - or was never recorded - can be found and collected. Worked out from the fee ledger itself
+    (the same records as the Fees page and the Due Fees Report), so it is never out of step with them. `duration` is the admission date."""
+    q: dict = {"status": "completed", "student_id": {"$ne": None}}
+    if student_id:
+        q["student_id"] = student_id
+    apps = await F.db.onboarding.find(q, {"_id": 0}).to_list(200000)
+    apps = [a for a in apps if not a.get("admission_fee_paid") or a.get("admission_payment_status") == "failed"]
+    if not apps:
+        return []
+    sids = {a["student_id"] for a in apps}
+    # (the shared lookup does not carry the session, admission date or phone, which this report filters on and shows)
+    fields = {**F._REPORT_STUDENT_FIELDS, "is_active": 1, "academic_year": 1, "admission_date": 1, "parent_phone": 1, "phone": 1}
+    smap = {x["student_id"]: x for x in await F.db.students.find({"student_id": {"$in": list(sids)}}, fields).to_list(100000)}
+    owing: dict = {}
+    for e in await F.db.student_ledger.find({"student_id": {"$in": list(sids)}, "fee_type": {"$in": ["one_time", "yearly"]},
+                                             "status": {"$in": ["pending", "overdue", "partially_paid"]}}, {"_id": 0}).to_list(500000):
+        net = _money(e.get("net_amount")) if e.get("net_amount") is not None else round(_money(e.get("gross_amount")) - _money(e.get("concession_amount")), 2)
+        bal = round(net - _money(e.get("amount_paid")), 2)
+        if bal > 0.005:
+            owing[e["student_id"]] = round(owing.get(e["student_id"], 0) + bal, 2)
+    paid_any = {p["student_id"] for p in await F.db.fee_payments.find(
+        {"student_id": {"$in": list(sids)}, "reversal_of": {"$exists": False}}, {"_id": 0, "student_id": 1}).to_list(500000)}
+    names = await F._collector_display_names([a.get("created_by") for a in apps])
+    rs = re_ = None
+    if duration and duration != "all_time":
+        rs, re_ = F._duration_range(duration, start_date, end_date)
+    status = (student_status or "active").lower()
+    rows = []
+    for a in apps:
+        s = smap.get(a["student_id"])
+        if not s or a["student_id"] not in owing or not F._rpt_student_ok(s, class_name, section):
+            continue
+        if academic_year and s.get("academic_year") != academic_year:
+            continue
+        if status == "active" and not s.get("is_active", True):
+            continue
+        if status == "inactive" and s.get("is_active", True):
+            continue
+        adm_date = str(s.get("admission_date") or a.get("completed_at") or "")[:10]
+        if rs and not (rs <= adm_date <= re_):
+            continue
+        if a.get("admission_payment_status") == "failed":
+            label = "Payment Failed"
+        elif a["student_id"] in paid_any:
+            label = "Part Paid"
+        else:
+            label = "Payment Pending"
+        rows.append({
+            "admission_date": adm_date, "admission_number": s.get("admission_number", ""),
+            "student_name": f"{s.get('first_name', '')} {s.get('last_name', '')}".strip(),
+            "class_section": f"{s.get('class_name', '')} ({s['section']})" if s.get("section") else s.get("class_name", ""),
+            "mobile": s.get("parent_phone") or s.get("phone") or "", "payment_status": label, "outstanding": owing[a["student_id"]],
+            "attempts": str(a.get("admission_payment_attempts") or 0), "reason": a.get("admission_payment_error") or "",
+            "admitted_by": names.get(a.get("created_by"), ""),
+        })
+    rows.sort(key=lambda r: (r["admission_date"], r["admission_number"]), reverse=True)
+    return rows
 
 
 @F.router.get("/fees/reports/payment-methods")
@@ -835,6 +902,7 @@ def register():
     F._add_report_routes("income-group", "Income Group Report", GROUP_COLUMNS, _income_group_rows, "income-group-report")
     F._add_report_routes("due-fees", "Due Fees Report", DUE_FEE_COLUMNS, _due_fees_rows, "due-fees-report")
     F._add_report_routes("payment", "Payment Report", PAYMENT_COLUMNS, _payment_rows, "payment-report")
+    F._add_report_routes("unpaid-admissions", "Unpaid Admission Payments", UNPAID_ADMISSION_COLUMNS, _unpaid_admission_rows, "unpaid-admission-payments")
     F._add_report_routes("payroll", "Payroll Report", PAYROLL_COLUMNS, _payroll_rows, "payroll-report")
 
 

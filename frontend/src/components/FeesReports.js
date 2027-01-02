@@ -415,6 +415,9 @@ const CollectionReport = ({ classes, sections }) => {
     { key: 'due_date',        label: 'Due Date',         value: (r) => fmtDate(r.due_date), render: (r) => fmtDate(r.due_date) },
     { key: 'last',            label: 'Last Payment',     value: (r) => fmtDate(r.last_payment_date), render: (r) => fmtDate(r.last_payment_date) },
     { key: 'collected_by',    label: 'Collected By',     value: (r) => r.collected_by || '—' },
+    { key: 'receipts',        label: 'Receipt No',       value: (r) => r.receipt_numbers || '—' },
+    { key: 'mode',            label: 'Mode',             value: (r) => r.payment_modes || '—' },
+    { key: 'txn',             label: 'Transaction ID',   value: (r) => r.transaction_ids || '—' },
     { key: 'total_collected', label: 'Total Paid (Rs.)',   value: (r) => r.total_collected, render: (r) => inr(r.total_collected) },
   ], []);
 

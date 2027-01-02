@@ -768,6 +768,8 @@ async def complete_onboarding(onboarding_id: str, request: Request):
             "admission_number": admission_number,
             "admin_override": admin_override,
             "completed_at": datetime.now(timezone.utc).isoformat(),
+            "admission_payment_status": "pending",      # until the admission payment is recorded (or fails)
+            "admission_payment_error": None,
         }}
     )
 

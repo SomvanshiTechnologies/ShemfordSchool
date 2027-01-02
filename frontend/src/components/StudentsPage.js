@@ -212,6 +212,8 @@ const StudentsPage = () => {
   const [onbDocuments, setOnbDocuments] = useState({}); // { doc_type: { file_name, file_url } }
   const [onbDocLoading, setOnbDocLoading] = useState({});
   const [onbResult, setOnbResult] = useState(null);
+  const [payLeaveAsk, setPayLeaveAsk] = useState(false);   // asking whether to leave an admission whose payment was not recorded
+  const [onbRefError, setOnbRefError] = useState('');      // the reference typed is already on another payment
   const [onbLoading, setOnbLoading] = useState(false);
   const [onbErrors, setOnbErrors] = useState({});
   const [onbSkipDocs, setOnbSkipDocs] = useState(false);
@@ -427,11 +429,14 @@ const StudentsPage = () => {
     setOnbSkipDocs(false);
     setOnbPayment({ method: 'cash', transaction_id: '', remarks: '' });
     setOnbPaymentLoading(false);
+    setPayLeaveAsk(false);
+    setOnbRefError('');
     setShowOnboarding(false);
   };
 
   // Closing: outside clicks never close the window. The X / Esc ask first when there is something to lose.
   const requestCloseOnboarding = () => {
+    if (onbResult?.payment_error) { setPayLeaveAsk(true); return; }   // the student is saved but the payment is not: do not leave by accident
     if (onbHasProgress) setShowExitConfirm(true);
     else resetOnboarding();
   };
@@ -661,6 +666,67 @@ const StudentsPage = () => {
     docFileInputRefs.current[docType].click();
   };
 
+  // What the server answered, as text (it may be a message or a list of validation problems).
+  const errText = (e, fallback) => {
+    if (e && !e.response) return 'No answer from the server, so it is not known whether the payment was saved. Press Retry Payment: if it was saved you will be told the fees are already paid, and nothing is collected twice.';
+    const d = e?.response?.data?.detail;
+    if (typeof d === 'string') return d;
+    if (Array.isArray(d)) return d.map(x => x.msg).filter(Boolean).join('; ') || fallback;
+    return fallback;
+  };
+
+  // Records the admission payment for a student that already exists. Used for the first try and for "Retry Payment": only fees
+  // still unpaid are picked up, so a retry never creates the student or the fees again and can not collect anything twice.
+  const recordAdmissionPayment = async (studentId) => {
+    const totalDue = onbAdmissionDue(onbFeeData?.admission_time_fee);
+    const payPayload = {
+      student_id: studentId,
+      payment_method: onbPayment.method,
+      transaction_id: onbPayment.transaction_id || undefined,
+      remarks: onbPayment.remarks || 'Collected at admission',
+      payment_date: onbPayDate || onbAdmissionDate,
+      ...(onbMonths ? { months: onbMonths } : {}),
+    };
+    // Partial collection — any positive amount below the total due.
+    const partial = parseFloat(onbPayment.partial_amount);
+    if (onbPayment.partial_amount && partial > 0 && partial < totalDue) {
+      payPayload.amount = partial;
+    }
+    // Split — cash + online must equal the amount being collected.
+    if (onbPayment.method === 'split') {
+      const cash = parseFloat(onbPayment.split_cash) || 0;
+      const online = parseFloat(onbPayment.split_online) || 0;
+      payPayload.split_payments = { cash, online };
+      // Keep the collected amount in sync with the split total.
+      if (!payPayload.amount && (cash + online) < totalDue) payPayload.amount = cash + online;
+    }
+    const payRes = await api.post('/fees/admission-payment', payPayload);
+    return {
+      receiptNumber: payRes.data.receipt_number,
+      paymentId: payRes.data.payment?.payment_id || payRes.data.payment_id,
+      message: payRes.data.message || `Payment recorded — Receipt: ${payRes.data.receipt_number}`,
+    };
+  };
+
+  // Things that would make the payment fail are found BEFORE the student is created: nothing half-done is left behind.
+  const admissionPaymentProblem = async () => {
+    if (!(onbFeeData?.fee_breakdown?.length > 0)) return '';
+    if (onbPayment.method === 'split' && (parseFloat(onbPayment.split_cash) || 0) <= 0 && (parseFloat(onbPayment.split_online) || 0) <= 0) {
+      return 'Enter at least one split amount';
+    }
+    const ref = (onbPayment.transaction_id || '').trim();
+    if (ref && onbPayment.method !== 'cash' && onbPayment.method !== 'split') {
+      try {
+        const r = await api.get('/fees/check-transaction', { params: { transaction_id: ref } });
+        if (r.data?.exists) {
+          const who = [r.data.student_name, r.data.admission_number].filter(Boolean).join(' - ');
+          return `Reference '${ref}' is already recorded on receipt ${r.data.receipt_number || '-'}${who ? ` (${who})` : ''}. Enter the correct reference - no student has been created.`;
+        }
+      } catch { /* the server checks it again when the payment is saved */ }
+    }
+    return '';
+  };
+
   // printAfter=true is "Complete Admission & Print": everything is saved first, then the receipt opens in a new tab.
   const onbInFlight = useRef(false);
   const handleOnbComplete = async (printAfter = false) => {
@@ -678,6 +744,15 @@ const StudentsPage = () => {
         onbInFlight.current = false;
         return;
       }
+      const problem = await admissionPaymentProblem();
+      if (problem) {
+        setOnbRefError(problem.startsWith('Reference') ? problem : '');
+        toast.error(problem);
+        setOnbLoading(false);
+        onbInFlight.current = false;
+        return;
+      }
+      setOnbRefError('');
       const res = await api.post(`/onboarding/${onbId}/complete`, {
         admin_override: onbSkipDocs,
         ...(onbAdmNo.trim() && onbAdmNo.trim() !== onbNextAdmNo ? { admission_number: onbAdmNo.trim() } : {}),
@@ -690,54 +765,55 @@ const StudentsPage = () => {
       // 2. Record the admission fee payment immediately (if fee breakdown exists)
       let receiptNumber = null;
       let admissionPaymentId = null;
+      let paymentError = null;
       if (admissionResult.admission_time_fee > 0 || onbFeeData?.fee_breakdown?.length > 0) {
         setOnbPaymentLoading(true);
         try {
-          const totalDue = onbAdmissionDue(onbFeeData?.admission_time_fee);
-          const payPayload = {
-            student_id: admissionResult.student_id,
-            payment_method: onbPayment.method,
-            transaction_id: onbPayment.transaction_id || undefined,
-            remarks: onbPayment.remarks || 'Collected at admission',
-            payment_date: onbPayDate || onbAdmissionDate,
-            ...(onbMonths ? { months: onbMonths } : {}),
-          };
-          // Partial collection — any positive amount below the total due.
-          const partial = parseFloat(onbPayment.partial_amount);
-          if (onbPayment.partial_amount && partial > 0 && partial < totalDue) {
-            payPayload.amount = partial;
-          }
-          // Split — cash + online must equal the amount being collected.
-          if (onbPayment.method === 'split') {
-            const cash = parseFloat(onbPayment.split_cash) || 0;
-            const online = parseFloat(onbPayment.split_online) || 0;
-            if (cash <= 0 && online <= 0) {
-              toast.error('Enter at least one split amount');
-              setOnbPaymentLoading(false);
-              return;
-            }
-            payPayload.split_payments = { cash, online };
-            // Keep the collected amount in sync with the split total.
-            if (!payPayload.amount && (cash + online) < totalDue) payPayload.amount = cash + online;
-          }
-          const payRes = await api.post('/fees/admission-payment', payPayload);
-          receiptNumber = payRes.data.receipt_number;
-          admissionPaymentId = payRes.data.payment?.payment_id || payRes.data.payment_id;
-          toast.success(payRes.data.message || `Payment recorded — Receipt: ${receiptNumber}`);
+          const paid = await recordAdmissionPayment(admissionResult.student_id);
+          receiptNumber = paid.receiptNumber;
+          admissionPaymentId = paid.paymentId;
+          toast.success(paid.message);
         } catch (payErr) {
-          // Non-fatal: admission succeeded but payment recording failed
-          toast.error('Admission done, but payment recording failed. Record it from the Fees tab.');
+          // The student and the fees are saved; only the payment is not. It is shown on the result screen (not just a toast) with
+          // the server's reason and a Retry Payment button.
+          paymentError = errText(payErr, 'The payment could not be recorded.');
         } finally { setOnbPaymentLoading(false); }
       }
 
-      setOnbResult({ ...admissionResult, receipt_number: receiptNumber, admission_payment_id: admissionPaymentId });
+      setOnbResult({ ...admissionResult, receipt_number: receiptNumber, admission_payment_id: admissionPaymentId, payment_error: paymentError });
       setOnbStep(5);
       if (admissionPaymentId) openReceiptPreview(admissionPaymentId, receiptNumber, printAfter === true);
       fetchStudents(page, searchTerm);
-      toast.success(`Student admitted! Admission No: ${admissionResult.admission_number}`);
+      if (paymentError) toast.warning('Admission saved, but the payment was NOT recorded. Retry it on this screen.');
+      else toast.success(`Student admitted! Admission No: ${admissionResult.admission_number}`);
     } catch (err) {
       toast.error(err.response?.data?.detail || 'Failed to complete admission');
     } finally { onbInFlight.current = false; setOnbLoading(false); }
+  };
+
+  // "Retry Payment" on the result screen: the same payment again, with whatever reference / method was corrected.
+  const retryAdmissionPayment = async () => {
+    if (!onbResult || onbInFlight.current) return;
+    onbInFlight.current = true;
+    setOnbPaymentLoading(true);
+    try {
+      const ref = (onbPayment.transaction_id || '').trim();
+      const paid = await recordAdmissionPayment(onbResult.student_id);
+      setOnbResult(r => ({ ...r, receipt_number: paid.receiptNumber, admission_payment_id: paid.paymentId, payment_error: null }));
+      setPayLeaveAsk(false);
+      toast.success(paid.message);
+      if (paid.paymentId) openReceiptPreview(paid.paymentId, paid.receiptNumber, false);
+      return ref;
+    } catch (e) {
+      const msg = errText(e, 'The payment could not be recorded.');
+      if (msg.startsWith('No pending admission fees')) {     // already collected some other way: nothing left to pay
+        setOnbResult(r => ({ ...r, payment_error: null }));
+        setPayLeaveAsk(false);
+        toast.info('The admission fees are already paid - nothing is left to collect.');
+      } else {
+        setOnbResult(r => ({ ...r, payment_error: msg }));
+      }
+    } finally { onbInFlight.current = false; setOnbPaymentLoading(false); }
   };
 
   const handleToggleWebLogin = async (studentId, currentEnabled) => {
@@ -2268,8 +2344,9 @@ const StudentsPage = () => {
                           className="mt-1 h-9 text-sm font-mono"
                           placeholder={onbPayment.method === 'cheque' ? 'e.g. 123456' : 'e.g. UTR / Ref No.'}
                           value={onbPayment.transaction_id}
-                          onChange={e => setOnbPayment(p => ({ ...p, transaction_id: e.target.value }))}
+                          onChange={e => { setOnbRefError(''); setOnbPayment(p => ({ ...p, transaction_id: e.target.value })); }}
                         />
+                        {onbRefError && <p className="text-[11px] text-red-600 mt-1" data-testid="onb-ref-error">{onbRefError}</p>}
                       </div>
                     )}
                     <div>
@@ -2325,10 +2402,47 @@ const StudentsPage = () => {
           {/* Step 5: Success */}
           {onbStep === 5 && onbResult && (
             <div className="text-center space-y-4">
-              <div className="h-16 w-16 rounded-full bg-green-100 flex items-center justify-center mx-auto">
-                <CheckCircle className="h-8 w-8 text-green-600" />
-              </div>
-              <h3 className="text-xl font-bold text-slate-900">Admission Successful!</h3>
+              {onbResult.payment_error ? (
+                <>
+                  <div className="h-16 w-16 rounded-full bg-red-100 flex items-center justify-center mx-auto">
+                    <AlertCircle className="h-8 w-8 text-red-600" />
+                  </div>
+                  <h3 className="text-xl font-bold text-red-700" data-testid="onb-payment-failed-title">Admission saved — payment NOT recorded</h3>
+                  <div className="text-left rounded-2xl border-2 border-red-300 bg-red-50 p-4 space-y-3" data-testid="onb-payment-failed">
+                    <p className="text-sm font-semibold text-red-800">Payment Failed — the fees are still unpaid.</p>
+                    <p className="text-sm text-red-700 break-words" data-testid="onb-payment-error">{onbResult.payment_error}</p>
+                    <p className="text-xs text-slate-600">The student and the fees are saved; nothing needs to be entered again. Correct the payment and retry.</p>
+                    {onbPayment.method !== 'cash' && onbPayment.method !== 'split' && (
+                      <div>
+                        <Label className="text-xs font-bold uppercase tracking-wider">{onbPayment.method === 'cheque' ? 'Cheque Number' : 'Transaction / UTR Number'}</Label>
+                        <Input className="mt-1 h-9 text-sm font-mono bg-white" value={onbPayment.transaction_id}
+                          onChange={e => setOnbPayment(p => ({ ...p, transaction_id: e.target.value }))} data-testid="onb-retry-reference" />
+                      </div>
+                    )}
+                    <div className="flex flex-wrap gap-2">
+                      <Button onClick={retryAdmissionPayment} disabled={onbPaymentLoading} className="bg-red-600 text-white hover:bg-red-700" data-testid="onb-retry-payment">
+                        {onbPaymentLoading ? <><Loader2 className="h-4 w-4 animate-spin mr-2" />Retrying...</> : 'Retry Payment'}
+                      </Button>
+                    </div>
+                    {payLeaveAsk && (
+                      <div className="rounded-xl border border-red-300 bg-white p-3 space-y-2" data-testid="onb-leave-unpaid">
+                        <p className="text-xs text-slate-700">Leave without recording the payment? The student is saved and the fees stay <b>unpaid</b> (Overdue) until you collect them from Fees → Collect.</p>
+                        <div className="flex gap-2">
+                          <Button size="sm" variant="outline" onClick={() => setPayLeaveAsk(false)}>Stay and retry</Button>
+                          <Button size="sm" className="bg-slate-900 text-white" onClick={resetOnboarding} data-testid="onb-leave-unpaid-confirm">Leave — payment stays unpaid</Button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="h-16 w-16 rounded-full bg-green-100 flex items-center justify-center mx-auto">
+                    <CheckCircle className="h-8 w-8 text-green-600" />
+                  </div>
+                  <h3 className="text-xl font-bold text-slate-900">Admission Successful!</h3>
+                </>
+              )}
               <Card className="text-left">
                 <CardContent className="p-4 space-y-2 text-sm">
                   <div className="flex justify-between">
@@ -2384,7 +2498,7 @@ const StudentsPage = () => {
                       </p>
                     </div>
                   )}
-                  {!onbSkipDocs && !onbResult.receipt_number && (
+                  {!onbSkipDocs && !onbResult.receipt_number && !onbResult.payment_error && (
                     <div className="border-t pt-3 mt-2 bg-slate-50 -mx-4 px-4 py-2 rounded-b-xl">
                       <p className="text-xs text-slate-700 font-semibold">
                         Collect payment from Fees → Collect tab using Admission No. {onbResult.admission_number}
@@ -2394,7 +2508,9 @@ const StudentsPage = () => {
                 </CardContent>
               </Card>
               <DialogFooter className="justify-center">
-                <Button onClick={resetOnboarding} className="bg-slate-900 text-white hover:bg-slate-800">Done</Button>
+                {onbResult.payment_error
+                  ? <Button variant="outline" onClick={() => setPayLeaveAsk(true)} data-testid="onb-done-unpaid">Leave without payment</Button>
+                  : <Button onClick={resetOnboarding} className="bg-slate-900 text-white hover:bg-slate-800">Done</Button>}
               </DialogFooter>
             </div>
           )}

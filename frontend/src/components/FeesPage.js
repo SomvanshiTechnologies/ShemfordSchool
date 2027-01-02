@@ -2265,15 +2265,6 @@ const FeesPage = () => {
                   {processingPayment && payingAction === 'collect' ? <Loader2 className="h-3 w-3 mr-2 animate-spin" /> : <CreditCard className="h-3 w-3 mr-2" />}
                   Collect
                 </Button>
-                <Button
-                  onClick={() => paySelected(true)}
-                  disabled={processingPayment}
-                  className="bg-orange-500 hover:bg-orange-600 text-white"
-                  data-testid="collect-print-btn"
-                >
-                  {processingPayment && payingAction === 'print' ? <Loader2 className="h-3 w-3 mr-2 animate-spin" /> : <Printer className="h-3 w-3 mr-2" />}
-                  Collect &amp; Print
-                </Button>
               </>
             )}
           </DialogFooter>
