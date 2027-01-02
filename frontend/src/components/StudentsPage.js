@@ -164,7 +164,7 @@ const StudentsPage = () => {
   const [onbAdmNo, setOnbAdmNo] = useState('');
   const [onbNextAdmNo, setOnbNextAdmNo] = useState('');
   // Optional discount given at admission (admin only): a fixed rupee amount off the new student's unpaid fees
-  const [onbDiscount, setOnbDiscount] = useState({ category_id: '', heads: {}, reason: '' });   // heads: { fee_component: 'amount' }
+  const [onbDiscount, setOnbDiscount] = useState({ category_id: '', mode: 'amount', total: '', reason: '' });   // mode: 'amount' (Rs) | 'percent'
   const [onbDiscountCategories, setOnbDiscountCategories] = useState([]);
   // discounts: admin, or an accountant an admin has switched "can give discounts" on for
   const canDiscount = isAdmin || (isAccountant && !!user?.can_apply_discount);
@@ -207,13 +207,28 @@ const StudentsPage = () => {
     .map(f => ({ comp: f.fee_component, label: f.label, top: Math.max(0, (f.gross_amount || 0) - (f.sibling_discount_amount || 0)), monthly: false }))
     .concat(onbPerMonth ? [{ comp: 'tuition', label: 'Monthly Fee (Tuition + E-Learning)', monthly: true,
       top: Math.max(0, (onbPerMonth.tuition || 0) - (onbPerMonth.tuition_discount || 0)) }] : []);
-  const onbHeadDiscount = (h) => {
-    const a = Math.max(0, parseFloat(onbDiscount.heads?.[h.comp]) || 0);
-    return Math.min(a, h.top) * (h.monthly ? (onbMonths || []).length : 1);
-  };
-  const onbDiscItems = canDiscount ? onbDiscountHeads
-    .map(h => ({ fee_component: h.comp, amount: Math.max(0, parseFloat(onbDiscount.heads?.[h.comp]) || 0) })).filter(d => d.amount > 0) : [];
-  const onbDiscAmt = canDiscount ? Math.round(onbDiscountHeads.reduce((t, h) => t + onbHeadDiscount(h), 0) * 100) / 100 : 0;
+  // ONE total discount (rupees or %) off the whole admission payable; it is shared out over the fee heads in proportion to what
+  // each costs at admission. The monthly head's share is turned into a per-month amount (it then stays off every month).
+  const onbMonthCount = (onbMonths || []).length;
+  const onbHeadPayable = (h) => h.top * (h.monthly ? onbMonthCount : 1);
+  const onbPayableTotal = onbDiscountHeads.reduce((t, h) => t + onbHeadPayable(h), 0);
+  const onbTotalDiscountWanted = (() => {
+    const v = Math.max(0, parseFloat(onbDiscount.total) || 0);
+    const d = onbDiscount.mode === 'percent' ? onbPayableTotal * Math.min(v, 100) / 100 : v;
+    return Math.round(Math.min(d, onbPayableTotal) * 100) / 100;
+  })();
+  const onbDiscSplit = (() => {
+    const live = onbDiscountHeads.filter(h => onbHeadPayable(h) > 0);
+    let left = onbTotalDiscountWanted;
+    return live.map((h, i) => {
+      const share = i === live.length - 1 ? left : Math.min(left, Math.round(onbTotalDiscountWanted * onbHeadPayable(h) / onbPayableTotal * 100) / 100);
+      left = Math.round((left - share) * 100) / 100;
+      const units = h.monthly ? onbMonthCount : 1;
+      return { h, amount: Math.round(Math.min(share / units, h.top) * 100) / 100, units };
+    }).filter(x => x.amount > 0);
+  })();
+  const onbDiscItems = canDiscount ? onbDiscSplit.map(x => ({ fee_component: x.h.comp, amount: x.amount })) : [];
+  const onbDiscAmt = canDiscount ? Math.round(onbDiscSplit.reduce((t, x) => t + x.amount * x.units, 0) * 100) / 100 : 0;
   const onbAdmissionDue = (fee) => Math.round(Math.max(0, (fee || 0) - onbDiscAmt) * 100) / 100;
   const [onbPayment, setOnbPayment] = useState({ method: 'cash', transaction_id: '', remarks: '', split_cash: '', split_online: '', partial_amount: '' });
   const [onbPaymentLoading, setOnbPaymentLoading] = useState(false);
@@ -344,7 +359,7 @@ const StudentsPage = () => {
     setOnbAdmissionDate(todayISO());
     setOnbPayDate('');
     setOnbAdmNo('');
-    setOnbDiscount({ category_id: '', heads: {}, reason: '' });
+    setOnbDiscount({ category_id: '', mode: 'amount', total: '', reason: '' });
     setOnbId(null);
     setOnbData({
       first_name: '', last_name: '', email: '', phone: '',
@@ -2036,7 +2051,7 @@ const StudentsPage = () => {
               {canDiscount && onbFeeData.fee_breakdown?.length > 0 && (
                 <div className="border border-slate-200 rounded-2xl p-4 space-y-3" data-testid="onb-discount">
                   <p className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                    Discount <span className="font-normal normal-case text-slate-400">(optional — a fixed amount off any fee; it stays until someone removes it)</span>
+                    Discount <span className="font-normal normal-case text-slate-400">(optional — one total off the admission payable, shared over the fees; it stays until someone removes it)</span>
                   </p>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
@@ -2054,29 +2069,39 @@ const StudentsPage = () => {
                         value={onbDiscount.reason} onChange={e => setOnbDiscount(d => ({ ...d, reason: e.target.value }))} />
                     </div>
                   </div>
-                  <div className="border border-slate-200 rounded-lg divide-y divide-slate-100" data-testid="onb-discount-heads">
-                    {onbDiscountHeads.map(h => {
-                      const raw = onbDiscount.heads?.[h.comp] ?? '';
-                      const amt = parseFloat(raw) || 0;
-                      return (
-                        <div key={h.comp} className="px-3 py-1.5">
-                          <div className="flex items-center gap-3">
-                            <div className="flex-1 min-w-0">
-                              <div className="text-sm font-medium truncate">{h.label}</div>
-                              <div className="text-[11px] text-slate-500">Rs.{h.top.toLocaleString()}{h.monthly ? ' a month · off every month, until removed' : ''}</div>
-                            </div>
-                            <div className="relative w-28">
-                              <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] text-slate-400 pointer-events-none">Rs.</span>
-                              <Input type="text" inputMode="decimal" className="h-8 text-sm pl-8 text-right" placeholder="0" value={raw}
-                                onChange={e => { const x = e.target.value.replace(/[^0-9.]/g, ''); const i = x.indexOf('.'); const v = i < 0 ? x : x.slice(0, i + 1) + x.slice(i + 1).replace(/\./g, ''); setOnbDiscount(d => ({ ...d, heads: { ...(d.heads || {}), [h.comp]: v } })); }}
-                                data-testid={`onb-discount-${h.comp}`} />
-                            </div>
-                          </div>
-                          {amt > h.top && <p className="text-[11px] text-red-600">More than the fee (Rs.{h.top.toLocaleString()}); only Rs.{h.top.toLocaleString()} will be taken off.</p>}
-                        </div>
-                      );
-                    })}
+                  <div className="flex items-end gap-2">
+                    <div className="flex-1">
+                      <Label className="text-xs font-bold uppercase tracking-wider">Total discount</Label>
+                      <div className="relative mt-1">
+                        <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] text-slate-400 pointer-events-none">{onbDiscount.mode === 'percent' ? '%' : 'Rs.'}</span>
+                        <Input type="text" inputMode="decimal" className="h-9 text-sm pl-8 text-right" placeholder="0" value={onbDiscount.total}
+                          onChange={e => { const x = e.target.value.replace(/[^0-9.]/g, ''); const i = x.indexOf('.'); const v = i < 0 ? x : x.slice(0, i + 1) + x.slice(i + 1).replace(/\./g, ''); setOnbDiscount(d => ({ ...d, total: v })); }}
+                          data-testid="onb-discount-total" />
+                      </div>
+                    </div>
+                    <div className="flex rounded-lg border border-slate-200 overflow-hidden h-9" role="group" aria-label="Discount type">
+                      {[['amount', 'Rs.'], ['percent', '%']].map(([m, t]) => (
+                        <button key={m} type="button" onClick={() => setOnbDiscount(d => ({ ...d, mode: m, total: '' }))}
+                          className={`px-3 text-sm font-semibold ${onbDiscount.mode === m ? 'bg-slate-900 text-white' : 'bg-white text-slate-600'}`}
+                          data-testid={`onb-discount-mode-${m}`}>{t}</button>
+                      ))}
+                    </div>
                   </div>
+                  {onbDiscount.mode === 'percent' && (parseFloat(onbDiscount.total) || 0) > 100 && <p className="text-[11px] text-red-600">A discount cannot be more than 100%; 100% will be used.</p>}
+                  {onbDiscount.mode !== 'percent' && (parseFloat(onbDiscount.total) || 0) > onbPayableTotal && <p className="text-[11px] text-red-600">More than the admission payable (Rs.{onbPayableTotal.toLocaleString()}); only that much will be taken off.</p>}
+                  {onbDiscSplit.length > 0 && (
+                    <div className="border border-slate-200 rounded-lg divide-y divide-slate-100" data-testid="onb-discount-split">
+                      <p className="px-3 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-500 bg-slate-50">Shared over the fees</p>
+                      {onbDiscSplit.map(x => (
+                        <div key={x.h.comp} className="px-3 py-1.5 flex items-center gap-3 text-sm">
+                          <span className="flex-1 min-w-0 truncate">{x.h.label}</span>
+                          <span className="text-[11px] text-slate-500">{x.h.monthly ? `Rs.${x.amount.toLocaleString()} x ${x.units} months` : ''}</span>
+                          <span className="font-medium">-Rs.{(x.amount * x.units).toLocaleString()}</span>
+                        </div>
+                      ))}
+                      <div className="px-3 py-1.5 flex justify-between text-sm font-bold"><span>Total discount</span><span>-Rs.{onbDiscAmt.toLocaleString()}</span></div>
+                    </div>
+                  )}
                 </div>
               )}
 
