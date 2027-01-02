@@ -173,9 +173,9 @@ const StudentsPage = () => {
   const showFees = isAdmin || isAccountant;
   const showWebControls = isAdmin;
   useEffect(() => {
-    if (!isAdmin || onbStep !== 4) return;
+    if (!canDiscount || onbStep !== 4) return;   // whoever may give a discount (admin, or an accountant with the switch on) needs the list
     api.get('/fees/discount-categories').then(r => setOnbDiscountCategories(Array.isArray(r.data) ? r.data : [])).catch(() => setOnbDiscountCategories([]));
-  }, [isAdmin, onbStep]);
+  }, [canDiscount, onbStep]);
   // the fixed discount comes off the earliest dues first, so the admission-time payable drops by the whole amount (down to 0)
   useEffect(() => {
     if (!showOnboarding) return;
@@ -229,6 +229,9 @@ const StudentsPage = () => {
   })();
   const onbDiscItems = canDiscount ? onbDiscSplit.map(x => ({ fee_component: x.h.comp, amount: x.amount })) : [];
   const onbDiscAmt = canDiscount ? Math.round(onbDiscSplit.reduce((t, x) => t + x.amount * x.units, 0) * 100) / 100 : 0;
+  // A discount amount is typed but no category chosen: the category becomes visibly required (display only - the check on submit is unchanged)
+  const onbCatMissing = onbDiscItems.length > 0 && !onbDiscount.category_id;
+  const onbCatRef = useRef(null);
   const onbAdmissionDue = (fee) => Math.round(Math.max(0, (fee || 0) - onbDiscAmt) * 100) / 100;
   const [onbPayment, setOnbPayment] = useState({ method: 'cash', transaction_id: '', remarks: '', split_cash: '', split_online: '', partial_amount: '' });
   const [onbPaymentLoading, setOnbPaymentLoading] = useState(false);
@@ -618,6 +621,9 @@ const StudentsPage = () => {
       // 1. Complete the onboarding → creates student + ledger entries
       if (onbDiscItems.length > 0 && !onbDiscount.category_id) {
         toast.error('Choose a discount category');
+        // take the user to the field that needs fixing
+        onbCatRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        onbCatRef.current?.querySelector('button')?.focus({ preventScroll: true });
         setOnbLoading(false);
         onbInFlight.current = false;
         return;
@@ -2054,14 +2060,17 @@ const StudentsPage = () => {
                     Discount <span className="font-normal normal-case text-slate-400">(optional — one total off the admission payable, shared over the fees; it stays until someone removes it)</span>
                   </p>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <Label className="text-xs font-bold uppercase tracking-wider">Category</Label>
-                      <DiscountCategoryPicker
-                        value={onbDiscount.category_id}
-                        onChange={v => setOnbDiscount(d => ({ ...d, category_id: v }))}
-                        categories={onbDiscountCategories}
-                        testId="onb-discount-category"
-                      />
+                    <div ref={onbCatRef}>
+                      <Label className="text-xs font-bold uppercase tracking-wider">Category{onbCatMissing && <span className="text-red-600"> *</span>}</Label>
+                      <div className={onbCatMissing ? 'rounded-md ring-2 ring-red-500' : ''}>
+                        <DiscountCategoryPicker
+                          value={onbDiscount.category_id}
+                          onChange={v => setOnbDiscount(d => ({ ...d, category_id: v }))}
+                          categories={onbDiscountCategories}
+                          testId="onb-discount-category"
+                        />
+                      </div>
+                      {onbCatMissing && <p className="text-[11px] text-red-600 mt-1" data-testid="onb-discount-category-error">Choose a category for this discount (required).</p>}
                     </div>
                     <div>
                       <Label className="text-xs font-bold uppercase tracking-wider">Reason</Label>
