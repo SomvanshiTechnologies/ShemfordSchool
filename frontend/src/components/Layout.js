@@ -350,6 +350,7 @@ const Sidebar = ({ isOpen, onClose }) => {
   const navigate  = useNavigate();
   const { user, logout } = useAuth();
   const menuItems = getMenuItems(user?.role || 'student');
+  const unreadAnnouncements = useUnreadAnnouncements(user);
 
   const handleLogout = async () => {
     await logout();
@@ -416,6 +417,12 @@ const Sidebar = ({ isOpen, onClose }) => {
                           >
                             <Icon className="sidebar-icon h-4 w-4 shrink-0" strokeWidth={1.5} />
                             <span className="truncate">{item.name}</span>
+                            {item.path === '/announcements' && unreadAnnouncements > 0 && (
+                              <span className="ml-auto min-w-[20px] h-5 px-1.5 rounded-full bg-orange-500 text-white text-[11px] font-bold flex items-center justify-center"
+                                    data-testid="announcements-unread-badge" aria-label={`${unreadAnnouncements} unread announcements`}>
+                                {unreadAnnouncements > 99 ? '99+' : unreadAnnouncements}
+                              </span>
+                            )}
                           </Link>
                         );
                       })}
@@ -453,6 +460,25 @@ const Sidebar = ({ isOpen, onClose }) => {
       </aside>
     </>
   );
+};
+
+// Unread announcements for the badge on the sidebar: refreshed on navigation, every minute, when the tab is shown again, and the
+// moment the Announcements page marks everything as read.
+const useUnreadAnnouncements = (user) => {
+  const [count, setCount] = useState(0);
+  const location = useLocation();
+  useEffect(() => {
+    if (!user) { setCount(0); return undefined; }
+    let live = true;
+    const load = () => api.get('/announcements/unread-count').then((r) => { if (live) setCount(r.data?.count || 0); }).catch(() => {});
+    load();
+    const timer = setInterval(load, 60000);
+    const onShow = () => { if (document.visibilityState === 'visible') load(); };
+    document.addEventListener('visibilitychange', onShow);
+    window.addEventListener('announcements-seen', load);
+    return () => { live = false; clearInterval(timer); document.removeEventListener('visibilitychange', onShow); window.removeEventListener('announcements-seen', load); };
+  }, [user, location.pathname]);
+  return count;
 };
 
 const Layout = ({ children }) => {

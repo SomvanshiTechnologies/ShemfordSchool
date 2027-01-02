@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException, Request, UploadFile, File, Form
 from typing import Optional
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import os
 import uuid
@@ -40,6 +40,17 @@ def _public(ann: dict) -> dict:
 EDITABLE_ANNOUNCEMENT_FIELDS = ("title", "content", "priority", "target_type", "target_value", "target_audiences", "target_section", "voice_note_id")
 
 
+# Announcements aimed at a class, a department or one person are reached only through that aim. `target_audiences` ("students",
+# "parents" ...) then says WHICH of those people, it never widens who gets it - without this a class announcement that lists
+# "student" reached the students of every class.
+_NOT_SCOPED = {"$nin": ["class", "department", "user"]}
+
+
+def _named_in(role: str) -> dict:
+    """The announcement names this role (or names nobody in particular, meaning everyone it is aimed at)."""
+    return {"$in": [None, [], role]}
+
+
 async def _audience_query(user: dict) -> dict:
     """The Mongo query for the announcements this user is an audience of (an admin sees them all)."""
     query = {"is_active": True}
@@ -50,14 +61,14 @@ async def _audience_query(user: dict) -> dict:
         query["$or"] = [
             {"target_type": "all"},
             {"target_type": "student"},
-            {"target_audiences": "student"},
+            {"target_audiences": "student", "target_type": _NOT_SCOPED},
             {"target_type": "user", "target_value": user["user_id"]},
         ]
         if student_class:
             # a class announcement with no section is for the whole class; with a section, only for that section
             student_section = student.get("section") if student else None
             query["$or"].append({"target_type": "class", "target_value": student_class,
-                                 "target_section": {"$in": [None, "", student_section]}})
+                                 "target_section": {"$in": [None, "", student_section]}, "target_audiences": _named_in("student")})
         if student:
             query["$or"].append({"target_value": student.get("student_id")})
     elif user["role"] == UserRole.PARENT:
@@ -66,10 +77,11 @@ async def _audience_query(user: dict) -> dict:
         query["$or"] = [
             {"target_type": "all"},
             {"target_type": "parent"},
-            {"target_audiences": "parent"},
+            {"target_audiences": "parent", "target_type": _NOT_SCOPED},
         ]
         for cls, sec in child_places:
-            query["$or"].append({"target_type": "class", "target_value": cls, "target_section": {"$in": [None, "", sec]}})
+            query["$or"].append({"target_type": "class", "target_value": cls, "target_section": {"$in": [None, "", sec]},
+                                 "target_audiences": _named_in("parent")})
     elif user["role"] == UserRole.TEACHER:
         emp = await db.employees.find_one({"user_id": user["user_id"]}, {"_id": 0, "department": 1})
         user_dept = emp.get("department") if emp else None
@@ -153,6 +165,27 @@ async def get_announcements(
 
     announcements = await db.announcements.find(query, {"_id": 0}).sort("created_at", -1).to_list(100)
     return [_public(a) for a in announcements]
+
+
+@router.get("/announcements/unread-count")
+async def unread_announcement_count(request: Request):
+    """How many announcements for this user are newer than the last time they opened the Announcements page (their own posts are not
+    counted). A user who has never opened it gets the last 7 days, so the badge is not a flood of old notices."""
+    user = await get_current_user(request)
+    doc = await db.users.find_one({"user_id": user["user_id"]}, {"_id": 0, "announcements_seen_at": 1}) or {}
+    since = doc.get("announcements_seen_at") or (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    query = await _audience_query(user)
+    query["created_at"] = {"$gt": since}
+    query["created_by"] = {"$ne": user["user_id"]}
+    return {"count": await db.announcements.count_documents(query)}
+
+
+@router.post("/announcements/mark-seen")
+async def mark_announcements_seen(request: Request):
+    """The user has opened the Announcements page: everything up to now counts as read."""
+    user = await get_current_user(request)
+    await db.users.update_one({"user_id": user["user_id"]}, {"$set": {"announcements_seen_at": datetime.now(timezone.utc).isoformat()}})
+    return {"ok": True}
 
 
 @router.put("/announcements/{announcement_id}")

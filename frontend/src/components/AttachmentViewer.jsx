@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { FileText, Image as ImageIcon, Loader2, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
+import { FileText, Image as ImageIcon, Loader2 } from 'lucide-react';
 import api from '../lib/api';
 import { useAuth } from '../contexts/AuthContext';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from './ui/dialog';
@@ -40,6 +40,7 @@ const AttachmentViewer = ({ announcementId, file, onClose }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [zoom, setZoom] = useState(1);
+  const [hidden, setHidden] = useState(false);   // the file is covered while a screen capture is likely, until the person clicks to carry on
   const box = useRef(null);
   const who = user?.name || user?.email || 'Viewer';
   const wm = useMemo(() => watermarkStyle(who), [who, file]);
@@ -89,6 +90,35 @@ const AttachmentViewer = ({ announcementId, file, onClose }) => {
     return () => window.removeEventListener('keydown', block, true);
   }, [file]);
 
+  // Screen capture can not be switched off by a web page, but the usual ways are made hard: the file is covered the moment the
+  // window loses focus (the Windows / Mac snipping tools and screen-recording pop-ups take focus), when the tab is hidden, and on the
+  // Print Screen / snipping keys - and the clipboard is overwritten so a Print Screen copy is empty. A person has to click to see the
+  // file again. (A photo of the screen taken with another device can not be stopped; the watermark names who was viewing.)
+  useEffect(() => {
+    if (!file) return undefined;
+    setHidden(false);
+    const cover = () => setHidden(true);
+    const onVisibility = () => { if (document.visibilityState !== 'visible') cover(); };
+    const onKey = (e) => {
+      const k = String(e.key || '').toLowerCase();
+      const snip = k === 'printscreen' || k === 'snapshot' || (k === 's' && e.shiftKey && (e.metaKey || e.getModifierState?.('OS'))) || (e.metaKey && e.shiftKey && ['3', '4', '5'].includes(k));
+      if (snip) {
+        cover();
+        try { navigator.clipboard?.writeText(' '); } catch { /* the cover is still in place */ }
+      }
+    };
+    window.addEventListener('blur', cover);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('keyup', onKey, true);
+    return () => {
+      window.removeEventListener('blur', cover);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('keyup', onKey, true);
+    };
+  }, [file]);
+
   const onWheel = (e) => {
     if (!(e.ctrlKey || e.metaKey)) return;
     e.preventDefault();
@@ -102,14 +132,14 @@ const AttachmentViewer = ({ announcementId, file, onClose }) => {
         <DialogHeader className="pr-8">
           <DialogTitle className="truncate text-base">{file?.name}</DialogTitle>
         </DialogHeader>
-        <div className="flex items-center gap-2">
-          <Button type="button" size="sm" variant="outline" className="h-8" onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))} title="Zoom out" data-testid="zoom-out"><ZoomOut className="h-4 w-4" /></Button>
-          <span className="text-xs w-12 text-center tabular-nums" data-testid="zoom-level">{Math.round(zoom * 100)}%</span>
-          <Button type="button" size="sm" variant="outline" className="h-8" onClick={() => setZoom((z) => Math.min(4, +(z + 0.25).toFixed(2)))} title="Zoom in" data-testid="zoom-in"><ZoomIn className="h-4 w-4" /></Button>
-          <Button type="button" size="sm" variant="ghost" className="h-8" onClick={() => setZoom(1)} title="Reset zoom"><RotateCcw className="h-4 w-4" /></Button>
-          <span className="ml-auto text-[11px] text-slate-500">View only — this file cannot be downloaded</span>
-        </div>
         <div ref={box} onWheel={onWheel} className="relative flex-1 min-h-[50vh] overflow-auto rounded-lg border border-slate-200 bg-slate-100 select-none" style={{ WebkitUserSelect: 'none' }}>
+          {hidden && (
+            <button type="button" onClick={() => setHidden(false)} data-testid="viewer-covered"
+              className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-1 bg-slate-900 text-white text-sm">
+              <span className="font-semibold">The file is hidden</span>
+              <span className="text-xs text-slate-300">Click here to continue viewing</span>
+            </button>
+          )}
           {loading && <div className="absolute inset-0 flex items-center justify-center"><Loader2 className="h-6 w-6 animate-spin text-slate-400" /></div>}
           {error && <p className="p-6 text-sm text-red-600">{error}</p>}
           {pages.length > 0 && (

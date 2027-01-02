@@ -2445,7 +2445,7 @@ async def list_discount_categories(request: Request, include_inactive: bool = Fa
 
 @router.post("/fees/discount-categories")
 async def create_discount_category(request: Request):
-    user = await require_roles(UserRole.ADMIN)(request)
+    user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
     body = await request.json()
     name = (body.get("name") or "").strip()
     if not name or len(name) > 60:
@@ -2466,7 +2466,7 @@ async def create_discount_category(request: Request):
 @router.put("/fees/discount-categories/{category_id}")
 async def update_discount_category(category_id: str, request: Request):
     """Rename or enable/disable a category. Fees already discounted keep the name they were given."""
-    user = await require_roles(UserRole.ADMIN)(request)
+    user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
     body = await request.json()
     cat = await db.discount_categories.find_one({"category_id": category_id}, {"_id": 0})
     if not cat:
@@ -2494,7 +2494,7 @@ async def update_discount_category(category_id: str, request: Request):
 async def delete_discount_category(category_id: str, request: Request):
     """Remove a category from the dropdown. One that has already been given to a student's fees can't be deleted
     (the reports group by it) — switch it off instead, which hides it from the dropdown but keeps the history."""
-    user = await require_roles(UserRole.ADMIN)(request)
+    user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
     cat = await db.discount_categories.find_one({"category_id": category_id}, {"_id": 0})
     if not cat:
         raise HTTPException(status_code=404, detail="Discount category not found")

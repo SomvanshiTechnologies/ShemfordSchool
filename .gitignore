@@ -99,3 +99,7 @@ frontend/node_modules/.cache/default-development/3.pack
 # ...but DO track the example templates (no secrets)
 !.env.example
 !backend/.env.example
+
+# uploaded announcement files and voice notes (kept on the server, never in git)
+backend/uploads/announcement_files/
+backend/uploads/voice_notes/

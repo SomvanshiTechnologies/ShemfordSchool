@@ -324,6 +324,8 @@ const AnnouncementsPage = () => {
 
   useEffect(() => {
     fetchData();
+    // opening this page counts everything as read; the sidebar badge updates straight away
+    api.post('/announcements/mark-seen').then(() => window.dispatchEvent(new Event('announcements-seen'))).catch(() => {});
   }, []);
 
   const fetchData = async () => {

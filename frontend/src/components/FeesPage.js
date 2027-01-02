@@ -1107,7 +1107,7 @@ const FeesPage = () => {
             {/* Controls */}
             <div className="flex flex-wrap gap-3 items-center justify-end">
               <div className="flex gap-2">
-                {user?.role === 'admin' && (
+                {isAdmin && (
                   <Button variant="outline" size="sm" className="text-xs" onClick={() => setShowCategoriesDialog(true)} data-testid="discount-categories-btn">
                     Discount Categories
                   </Button>
