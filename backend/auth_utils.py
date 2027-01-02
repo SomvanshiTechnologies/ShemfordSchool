@@ -327,6 +327,12 @@ async def enforce_session_scope(user, request, requested=None, *, admin_all_sess
     Pass the caller's resolved ``user`` and the endpoint's optional
     ``academic_year`` param as ``requested``."""
     asked = (requested or request_session(request) or "").strip() or None
+    if asked and asked.lower() in ("all", "*", "__all__"):
+        # an explicit "all sessions": report date ranges are not tied to one session. Honoured only for admin / accountant on
+        # endpoints that support all sessions; anywhere else it is ignored and the usual default applies.
+        asked = None
+        if user and user.get("role") in (UserRole.ADMIN, UserRole.ACCOUNTANT) and admin_all_sessions:
+            return None
     if user and user.get("role") in (UserRole.ADMIN, UserRole.ACCOUNTANT):
         if asked:
             return asked

@@ -21,7 +21,7 @@ import {
 import { toast } from 'sonner';
 import {
   Download, FileText, Plus, RefreshCw, CheckCircle, CreditCard,
-  Loader2, ChevronLeft, ChevronRight, IndianRupee, Users, TrendingUp, Calendar,
+  Loader2, ChevronLeft, ChevronRight, IndianRupee, Users, TrendingUp, Calendar, Landmark, Copy,
 } from 'lucide-react';
 
 const MONTHS = [
@@ -70,6 +70,21 @@ export const AdminPayrollView = ({ canManage = true, canApprove = true }) => {
   const [editRecord,   setEditRecord]   = useState(null);
   const [editForm,     setEditForm]     = useState({});
   const [savingEdit,   setSavingEdit]   = useState(false);
+  // An admin can open an employee's bank account details from the payroll row, to make the transfer.
+  const [bankView,     setBankView]     = useState(null);   // { record, loading, data }
+  const openBank = async (r) => {
+    setBankView({ record: r, loading: true, data: null });
+    try {
+      const res = await api.get(`/employees/${r.employee_id}`);
+      setBankView({ record: r, loading: false, data: res.data });
+    } catch (err) {
+      setBankView(null);
+      toast.error(err.response?.data?.detail || 'Could not load the bank details');
+    }
+  };
+  const copyText = (text, what) => {
+    try { navigator.clipboard.writeText(String(text)); toast.success(`${what} copied`); } catch { toast.error('Copy failed'); }
+  };
 
   const monthYear = `${year}-${String(month).padStart(2, '0')}`;
 
@@ -368,6 +383,12 @@ export const AdminPayrollView = ({ canManage = true, canApprove = true }) => {
                     </TableCell>
                     <TableCell>
                       <div className="flex items-center justify-end gap-1">
+                        {canApprove && (
+                          <Button variant="ghost" size="sm" className="h-7 px-2 text-xs rounded-lg text-slate-600" title="Bank account details"
+                            data-testid={`bank-${r.payroll_id}`} onClick={() => openBank(r)}>
+                            <Landmark className="h-3 w-3" />
+                          </Button>
+                        )}
                         <Button variant="ghost" size="sm" className="h-7 px-2 text-xs rounded-lg"
                           onClick={() => downloadPayslip(r.payroll_id, r.employee_name || r.employee_id)}>
                           <Download className="h-3 w-3" />
@@ -416,6 +437,48 @@ export const AdminPayrollView = ({ canManage = true, canApprove = true }) => {
           )}
         </CardContent>
       </Card>
+
+      {/* ── Bank account details (admin) ── */}
+      <Dialog open={!!bankView} onOpenChange={(o) => { if (!o) setBankView(null); }}>
+        <DialogContent className="sm:max-w-md rounded-2xl" data-testid="bank-dialog">
+          <DialogHeader>
+            <DialogTitle>Bank account details</DialogTitle>
+          </DialogHeader>
+          {bankView?.loading ? (
+            <div className="flex items-center justify-center py-8"><Loader2 className="h-5 w-5 animate-spin" /></div>
+          ) : bankView?.data ? (() => {
+            const d = bankView.data;
+            const row = (label, value, copy) => (
+              <div className="flex items-center justify-between gap-3 py-2 border-b border-slate-100 last:border-0">
+                <div className="min-w-0">
+                  <p className="text-[11px] uppercase tracking-wider text-slate-400">{label}</p>
+                  <p className="text-sm font-medium text-slate-900 break-all">{value || '—'}</p>
+                </div>
+                {copy && value ? (
+                  <Button variant="ghost" size="sm" className="h-7 px-2 shrink-0" title={`Copy ${label}`} onClick={() => copyText(value, label)}>
+                    <Copy className="h-3 w-3" />
+                  </Button>
+                ) : null}
+              </div>
+            );
+            return (
+              <div>
+                <p className="text-sm text-slate-500 mb-2">{bankView.record.employee_name || d.first_name} · {bankView.record.employee_id} · net pay <b className="text-slate-900">{fmt(bankView.record.net_salary)}</b></p>
+                <div className="rounded-xl border border-slate-200 px-3">
+                  {row('Account holder', d.bank_account_holder, true)}
+                  {row('Bank', d.bank_name, true)}
+                  {row('Account number', d.bank_account_number, true)}
+                  {row('IFSC', d.bank_ifsc, true)}
+                </div>
+                {!d.bank_account_number && <p className="text-xs text-amber-600 mt-2">No bank account is saved for this employee. Add it from Employees → Edit.</p>}
+              </div>
+            );
+          })() : null}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setBankView(null)}>Close</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* ── Generate dialog ── */}
       <Dialog open={showGenDlg} onOpenChange={setShowGenDlg}>

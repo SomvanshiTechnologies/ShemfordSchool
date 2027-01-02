@@ -202,6 +202,36 @@ async def create_student(student: StudentCreate, request: Request):
     return student_dict
 
 
+@router.get("/students/sibling-search")
+async def sibling_search(request: Request, q: str = ""):
+    """Find an existing student to link as a sibling at admission.
+
+    Unlike the normal student list this looks in EVERY session and includes students who have since left or were not moved
+    into the current session - a brother or sister who studied here last year still counts. Admin and accountant only; it
+    returns just enough to recognise the student."""
+    await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
+    term = (q or "").strip()
+    if len(term) < 2:
+        return []
+    prefix = "^" + re.escape(term)
+    parts = [re.escape(p) for p in term.split() if p]
+    ors = [
+        {"first_name": {"$regex": prefix, "$options": "i"}},
+        {"last_name": {"$regex": prefix, "$options": "i"}},
+        {"admission_number": {"$regex": prefix, "$options": "i"}},
+        {"student_id": term},
+    ]
+    if len(parts) >= 2:
+        ors.append({"$and": [{"first_name": {"$regex": "^" + parts[0], "$options": "i"}},
+                             {"last_name": {"$regex": "^" + parts[1], "$options": "i"}}]})
+    if len(term) >= 3:
+        for f in ("father_name", "mother_name", "parent_name", "father_phone", "mother_phone", "parent_phone"):
+            ors.append({f: {"$regex": prefix, "$options": "i"}})
+    fields = {"_id": 0, "student_id": 1, "admission_number": 1, "first_name": 1, "last_name": 1, "class_name": 1, "section": 1,
+              "academic_year": 1, "is_active": 1, "parent_name": 1, "father_name": 1, "mother_name": 1}
+    return await db.students.find({"$or": ors}, fields).sort([("academic_year", -1), ("first_name", 1)]).to_list(25)
+
+
 @router.get("/students")
 async def get_students(
     request: Request,
@@ -620,6 +650,58 @@ async def deactivate_student(student_id: str, request: Request):
         "name": f"{student['first_name']} {student['last_name']}"
     }, user)
     return {"message": "Student deactivated successfully", "student_id": student_id}
+
+
+# Collections that only hold what was created at admission; they go with the student. Anything else that mentions the student
+# (payments, attendance, marks, ...) is real history and stops the deletion.
+_DELETE_WITH_STUDENT = {"students", "users", "student_ledger", "student_documents", "onboarding", "audit_logs", "counters", "file_uploads"}
+_HISTORY_LABELS = {"fee_payments": "fee payments", "attendance": "attendance", "marks": "marks", "exam_results": "marks",
+                   "razorpay_orders": "online payments", "payment_orders": "online payments", "transfer_certificates": "a transfer certificate"}
+
+
+@router.delete("/students/{student_id}/permanent")
+async def delete_student_permanently(student_id: str, request: Request, reason: str = ""):
+    """PERMANENTLY delete a student who was admitted by mistake. ADMIN ONLY, and only while the student has no history: no
+    payment, no attendance, no marks, nothing else recorded against them. Their admission number is then free to be used again
+    (type it in the admission form; the automatic counter does not go backwards).
+
+    A student with any history cannot be deleted - deactivate instead. A deactivated student keeps the admission number reserved."""
+    user = await require_roles(UserRole.ADMIN)(request)
+    reason = (reason or "").strip()
+    if len(reason) < 3:
+        raise HTTPException(status_code=400, detail="Please give a reason for deleting this student.")
+    student = await db.students.find_one({"student_id": student_id}, {"_id": 0})
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    # money: any fee already paid (even part of it) on a ledger entry
+    paid = await db.student_ledger.count_documents({"student_id": student_id, "$or": [{"amount_paid": {"$gt": 0}}, {"payment_allocations.0": {"$exists": True}}]})
+    history = []
+    if paid:
+        history.append("fee payments")
+    for coll in await db.list_collection_names():
+        if coll in _DELETE_WITH_STUDENT or coll.startswith("system."):
+            continue
+        if await db[coll].count_documents({"student_id": student_id}, limit=1):
+            label = _HISTORY_LABELS.get(coll, coll.replace("_", " "))
+            if label not in history:
+                history.append(label)
+    if history:
+        raise HTTPException(status_code=409, detail=(
+            f"This student cannot be deleted: there are records of {', '.join(history)}. "
+            "Use Deactivate instead - it keeps the records and the admission number stays reserved."))
+
+    gone = {}
+    for coll in ("student_ledger", "student_documents", "onboarding"):
+        gone[coll] = (await db[coll].delete_many({"student_id": student_id})).deleted_count
+    if student.get("user_id"):
+        gone["users"] = (await db.users.delete_many({"user_id": student["user_id"], "role": "student"})).deleted_count
+    await db.students.delete_one({"student_id": student_id})
+    await create_audit_log("student", student_id, "delete", {
+        "name": f"{student.get('first_name', '')} {student.get('last_name', '')}".strip(),
+        "admission_number": student.get("admission_number"), "class": student.get("class_name"), "reason": reason, "removed": gone}, user)
+    return {"message": f"Student deleted. Admission number {student.get('admission_number')} can be used again.",
+            "student_id": student_id, "admission_number": student.get("admission_number")}
 
 
 @router.put("/students/{student_id}/reactivate")

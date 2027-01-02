@@ -48,8 +48,10 @@ def _online_part(p: dict) -> float:
     return round(float(p.get("amount") or 0), 2) if _is_online_method(p.get("payment_method")) else 0.0
 
 
-async def _payments_and_entries(duration, start_date, end_date, academic_year, student_id=None, payment_method=None):
+async def _payments_and_entries(duration, start_date, end_date, academic_year, student_id=None, payment_method=None, collected_by=None):
     q = F._payment_date_query(duration, start_date, end_date)
+    if F._collector_filter(collected_by) is not None:
+        q["collected_by"] = F._collector_filter(collected_by)
     if academic_year:
         q["academic_year"] = academic_year
     if student_id:
@@ -74,11 +76,11 @@ def _heads_text(entries: list) -> str:
 
 
 async def _collection_rows(duration, start_date, end_date, class_name, section, academic_year, payment_method,
-                           fee_component, fee_month, student_id, mode: str) -> list:
+                           fee_component, fee_month, student_id, mode: str, collected_by=None) -> list:
     """One row per payment. mode: 'online' | 'online_admission' | 'all'."""
     payments, by_id, smap = await _payments_and_entries(
         duration, start_date, end_date, academic_year, student_id,
-        payment_method if mode == "all" else None)
+        payment_method if mode == "all" else None, collected_by)
     rows = []
     for p in payments:
         s = smap.get(p["student_id"]) or {}
@@ -126,8 +128,7 @@ async def _collection_rows(duration, start_date, end_date, class_name, section, 
         })
     uids = list({r["collected_by"] for r in rows if r["collected_by"]})
     if uids:
-        users = await F.db.users.find({"user_id": {"$in": uids}}, {"_id": 0, "user_id": 1, "name": 1, "email": 1}).to_list(1000)
-        names = {u["user_id"]: u.get("name") or u.get("email") or u["user_id"] for u in users}
+        names = await F._collector_display_names(uids)
         for r in rows:
             r["collected_by"] = names.get(r["collected_by"], r["collected_by"])
     rows.sort(key=lambda r: (r["payment_date"], r["receipt_number"]), reverse=True)
@@ -135,21 +136,21 @@ async def _collection_rows(duration, start_date, end_date, class_name, section, 
 
 
 async def _online_rows(duration="all_time", start_date=None, end_date=None, class_name=None, section=None,
-                       fee_component=None, fee_month=None, student_id=None, academic_year=None, **_i):
+                       fee_component=None, fee_month=None, student_id=None, academic_year=None, collected_by=None, **_i):
     return await _collection_rows(duration, start_date, end_date, class_name, section, academic_year, None,
-                                  fee_component, fee_month, student_id, "online")
+                                  fee_component, fee_month, student_id, "online", collected_by)
 
 
 async def _online_admission_rows(duration="all_time", start_date=None, end_date=None, class_name=None, section=None,
-                                 fee_month=None, student_id=None, academic_year=None, **_i):
+                                 fee_month=None, student_id=None, academic_year=None, collected_by=None, **_i):
     return await _collection_rows(duration, start_date, end_date, class_name, section, academic_year, None,
-                                  None, fee_month, student_id, "online_admission")
+                                  None, fee_month, student_id, "online_admission", collected_by)
 
 
 async def _daily_rows(duration="today", start_date=None, end_date=None, class_name=None, section=None,
-                      fee_component=None, fee_month=None, payment_method=None, student_id=None, academic_year=None, **_i):
+                      fee_component=None, fee_month=None, payment_method=None, student_id=None, academic_year=None, collected_by=None, **_i):
     return await _collection_rows(duration, start_date, end_date, class_name, section, academic_year, payment_method,
-                                  fee_component, fee_month, student_id, "all")
+                                  fee_component, fee_month, student_id, "all", collected_by)
 
 
 # ── Balance Fees Report ───────────────────────────────────────────────────────────────────────────
@@ -407,23 +408,16 @@ async def _payroll_rows(duration="this_month", start_date=None, end_date=None, s
     return rows
 
 
-# ── Income / Expense reports ──────────────────────────────────────────────────────────────────────
+# ── Income reports ──────────────────────────────────────────────────────────────────────
 # Income  = income entries + every fee payment received (group "Fees", one row per day)
-# Expense = expense entries + every salary marked paid in payroll (group "Salaries", one row per employee)
 # Cancelled entries never count unless the report is asked for them (status=cancelled / all).
-
-def _session_of(iso: str) -> str:
-    d = F.datetime.strptime(iso[:10], "%Y-%m-%d").date()
-    y = d.year if d.month >= 4 else d.year - 1
-    return f"{y}-{y + 1}"
-
 
 async def _entry_rows(kind: str, duration, start_date, end_date, academic_year, category, status) -> list:
     status = (status or "active").lower()
     rs = re_ = None
     if duration and duration != "all_time":
         rs, re_ = F._duration_range(duration, start_date, end_date)
-    auto_group = "Fees" if kind == "income" else "Salaries"
+    auto_group = "Fees"
     q: dict = {"kind": kind}
     if status in ("active", "cancelled"):
         q["status"] = status
@@ -452,29 +446,12 @@ async def _entry_rows(kind: str, duration, start_date, end_date, academic_year, 
             for d, (amt, n) in per_day.items():
                 rows.append({"date": d, "group": "Fees", "description": f"Fee collections ({n} receipt{'s' if n != 1 else ''})", "party": "Students / parents",
                              "payment_mode": "Various", "reference": "", "amount": round(amt, 2), "status": "Active", "source": "fees", "entry_id": "", "entered_by": ""})
-        else:
-            pay = {"status": "paid"}
-            recs = await F.db.payroll.find(pay, {"_id": 0}).to_list(100000)
-            emap = {e["employee_id"]: e for e in await F.db.employees.find({}, {"_id": 0, "employee_id": 1, "first_name": 1, "last_name": 1}).to_list(100000)}
-            for r in recs:
-                d = str(r.get("paid_at") or "")[:10]
-                if len(d) != 10 or (rs and not (rs <= d <= re_)) or (academic_year and _session_of(d) != academic_year):
-                    continue
-                e = emap.get(r["employee_id"], {})
-                name = f"{e.get('first_name', '')} {e.get('last_name', '')}".strip() or r["employee_id"]
-                rows.append({"date": d, "group": "Salaries", "description": f"Salary {r.get('month_year', '')}", "party": name, "payment_mode": "Bank transfer",
-                             "reference": r.get("payment_reference") or "", "amount": round(float(r.get("net_salary") or 0), 2), "status": "Active",
-                             "source": "payroll", "entry_id": "", "entered_by": ""})
     rows.sort(key=lambda r: (r["date"], r["group"]), reverse=True)
     return rows
 
 
 async def _income_rows(duration="all_time", start_date=None, end_date=None, academic_year=None, category=None, status=None, **_i):
     return await _entry_rows("income", duration, start_date, end_date, academic_year, category, status)
-
-
-async def _expense_rows(duration="all_time", start_date=None, end_date=None, academic_year=None, category=None, status=None, **_i):
-    return await _entry_rows("expense", duration, start_date, end_date, academic_year, category, status)
 
 
 def _by_group(rows: list) -> list:
@@ -491,24 +468,254 @@ async def _income_group_rows(**kw):
     return _by_group(await _income_rows(**kw))
 
 
-async def _expense_group_rows(**kw):
-    return _by_group(await _expense_rows(**kw))
+# ── Due Fees Report and Payment Report (one line per fee) ─────────────────────────────────────────
+
+def _fee_line_label(e: dict) -> str:
+    """The fee head, with the month for a monthly fee: 'Tuition + E-Learning Fee (Jan 2027)'."""
+    label = F._category_label(e)
+    if e.get("fee_type") == "monthly" and e.get("due_date"):
+        try:
+            label += " (" + F.datetime.strptime(str(e["due_date"])[:10], "%Y-%m-%d").strftime("%b %Y") + ")"
+        except ValueError:
+            pass
+    return label
 
 
-async def _income_expense_rows(duration="all_time", start_date=None, end_date=None, academic_year=None, **_i):
-    inc = await _entry_rows("income", duration, start_date, end_date, academic_year, None, "active")
-    exp = await _entry_rows("expense", duration, start_date, end_date, academic_year, None, "active")
-    months: dict = {}
-    for r in inc:
-        months.setdefault(r["date"][:7], [0.0, 0.0])[0] += r["amount"]
-    for r in exp:
-        months.setdefault(r["date"][:7], [0.0, 0.0])[1] += r["amount"]
-    rows, cum = [], 0.0
-    for m in sorted(months):
-        i_, e_ = round(months[m][0], 2), round(months[m][1], 2)
-        cum = round(cum + i_ - e_, 2)
-        rows.append({"month": m, "income": i_, "expense": e_, "net": round(i_ - e_, 2), "cumulative": cum})
-    return rows
+def _money(v) -> float:
+    try:
+        return round(float(v or 0), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _ledger_filter(fee_component, fee_month, e: dict) -> bool:
+    if fee_component:
+        ok = {fee_component} | ({"e_learning"} if fee_component == "tuition" else set())
+        if e.get("fee_component") not in ok:
+            return False
+    if fee_month and (e.get("due_date") or "")[5:7] != fee_month:
+        return False
+    return True
+
+
+def _with_subtotals(rows: list, group_by, key_fns: dict, label_fns: dict, fields: list, sum_fields: list, label_field: str) -> list:
+    """Order the rows by the chosen grouping and add a 'Total - <group>' line after each group and a grand total at the end.
+    With no grouping (or an unknown one) the rows are returned unchanged."""
+    kf = key_fns.get(group_by or "")
+    if not kf:
+        return rows
+    rows = sorted(rows, key=lambda r: str(kf(r)).lower())     # stable: the existing order is kept inside a group
+    out, cur, acc, grand = [], object(), None, {f: 0.0 for f in sum_fields}
+
+    def total_row(name, sums):
+        t = {f: "" for f in fields}
+        t.update({f: round(sums[f], 2) for f in sum_fields})
+        t[label_field] = name
+        t["is_subtotal"] = True
+        return t
+
+    for r in rows:
+        k = kf(r)
+        if k != cur:
+            if acc is not None:
+                out.append(total_row(f"Total — {label_fns[group_by](cur)}", acc))
+            cur, acc = k, {f: 0.0 for f in sum_fields}
+        for f in sum_fields:
+            acc[f] += r.get(f) or 0
+            grand[f] += r.get(f) or 0
+        out.append(r)
+    if acc is not None:
+        out.append(total_row(f"Total — {label_fns[group_by](cur)}", acc))
+        out.append(total_row("Grand total", grand))
+    return out
+
+
+async def _students_by_id(student_ids) -> dict:
+    fields = dict(F._REPORT_STUDENT_FIELDS)
+    fields.update({"is_active": 1})
+    sts = await F.db.students.find({"student_id": {"$in": list(student_ids)}}, fields).to_list(100000) if student_ids else []
+    return {s["student_id"]: s for s in sts}
+
+
+async def _user_names(ids) -> dict:
+    return await F._collector_display_names(ids)
+
+
+DUE_FIELDS = ["admission_number", "student_name", "class_section", "fee_type", "total_fee", "paid", "discount", "fine", "balance"]
+
+
+async def _due_fees_rows(duration="all_time", start_date=None, end_date=None, class_name=None, section=None, fee_component=None,
+                         fee_month=None, academic_year=None, collected_by=None, group_by=None, student_id=None,
+                         student_status="active", **_i) -> list:
+    """One line per fee that still has a balance: what the fee is, what is paid, the discount and fine on it, what is left.
+    Balance = fee - discount + fine - paid, so a part-paid fee shows only what remains. `duration` narrows by DUE DATE."""
+    q: dict = {"status": {"$in": ["pending", "overdue", "partially_paid"]}}
+    if academic_year:
+        q["academic_year"] = academic_year
+    if duration and duration != "all_time":
+        rs, re_ = F._duration_range(duration, start_date, end_date)
+        q["due_date"] = {"$gte": rs, "$lte": re_}
+    if student_id:
+        q["student_id"] = student_id
+    entries = [e for e in await F.db.student_ledger.find(q, {"_id": 0}).to_list(200000) if _ledger_filter(fee_component, fee_month, e)]
+    smap = await _students_by_id({e["student_id"] for e in entries})
+    status = (student_status or "active").lower()
+
+    collectors = {}
+    wanted_collectors = {x.strip() for x in str(collected_by or "").split(",") if x.strip()}
+    if collected_by:
+        pids = {a.get("payment_id") for e in entries for a in (e.get("payment_allocations") or [])} | {e.get("payment_id") for e in entries}
+        pays = await F.db.fee_payments.find({"payment_id": {"$in": [p for p in pids if p]}}, {"_id": 0, "payment_id": 1, "collected_by": 1}).to_list(200000)
+        collectors = {p["payment_id"]: p.get("collected_by") for p in pays}
+
+    rows = []
+    for e in entries:
+        s = smap.get(e["student_id"])
+        if not s or not F._rpt_student_ok(s, class_name, section):
+            continue
+        if status == "active" and not s.get("is_active", True):
+            continue
+        if status == "inactive" and s.get("is_active", True):
+            continue
+        gross, disc, fine, paid = _money(e.get("gross_amount")), _money(e.get("concession_amount")), _money(e.get("late_fee_applied")), _money(e.get("amount_paid"))
+        net = _money(e.get("net_amount")) if e.get("net_amount") is not None else round(gross - disc + fine, 2)
+        bal = round(net - paid, 2)
+        if bal <= 0.005:
+            continue
+        if collected_by:
+            if paid <= 0.005:
+                continue                                   # nothing collected on it yet, so nobody collected it
+            ids = [a.get("payment_id") for a in (e.get("payment_allocations") or [])] or [e.get("payment_id")]
+            if not any(collectors.get(i) in wanted_collectors for i in ids):
+                continue
+        rows.append({
+            "admission_number": s.get("admission_number", ""), "student_name": f"{s.get('first_name', '')} {s.get('last_name', '')}".strip(),
+            "class_section": F._rpt_class_section(s), "fee_type": _fee_line_label(e),
+            "total_fee": gross, "paid": paid, "discount": disc, "fine": fine, "balance": bal,
+            "_class": s.get("class_name") or "", "_fee": F._category_label(e), "_due": str(e.get("due_date") or "")[:10],
+        })
+    rows.sort(key=lambda r: (r["class_section"], r["student_name"], r["_due"]))
+    return _with_subtotals(
+        rows, group_by,
+        {"class": lambda r: r["_class"] + "|" + r["class_section"], "fee_type": lambda r: r["_fee"], "student": lambda r: r["student_name"] + "|" + r["admission_number"]},
+        {"class": lambda k: k.split("|")[1] or "No class", "fee_type": lambda k: k, "student": lambda k: k.split("|")[0]},
+        DUE_FIELDS, ["total_fee", "paid", "discount", "fine", "balance"], "student_name")
+
+
+PAY_FIELDS = ["payment_id", "date", "admission_number", "student_name", "class_section", "fee_type", "collect_by", "payment_mode",
+              "paid_amount", "discount", "fine", "total"]
+
+
+async def _payment_rows(duration="all_time", start_date=None, end_date=None, class_name=None, section=None, fee_component=None,
+                        fee_month=None, academic_year=None, collected_by=None, group_by=None, payment_status="all",
+                        payment_method=None, student_id=None, **_i) -> list:
+    """Paid lines (one per fee a payment covered) and/or Unpaid lines (one per fee still owing), chosen by `payment_status`.
+
+    A paid line is what THAT payment put towards that fee; a fee paid in instalments has a line for each. A payment that was
+    reversed, in whole or for one fee, no longer counts (the fee goes back to Unpaid). Discount and Fine on a line are that
+    line's share of the fee's discount and fine, so totals never count them twice. Total = Paid + Discount - Fine: the fee (before
+    discount and fine) that the line settles."""
+    want = (payment_status or "all").lower()
+    rows = []
+
+    def share(e, amount):
+        net = _money(e.get("net_amount")) or 0.0
+        p = min(1.0, amount / net) if net > 0 else 1.0
+        return round(_money(e.get("concession_amount")) * p, 2), round(_money(e.get("late_fee_applied")) * p, 2)
+
+    if want in ("paid", "all"):
+        pq = F._payment_date_query(duration or "all_time", start_date, end_date)
+        if academic_year:
+            pq["academic_year"] = academic_year
+        if payment_method:
+            pq["payment_method"] = F._payment_method_filter(payment_method)
+        if F._collector_filter(collected_by) is not None:
+            pq["collected_by"] = F._collector_filter(collected_by)
+        if student_id:
+            pq["student_id"] = student_id
+        pq["reversal_of"] = None                      # the original receipts; a reversal is not a payment
+        payments = [p for p in await F.db.fee_payments.find(pq, {"_id": 0}).to_list(200000) if _money(p.get("amount")) > 0]
+        lids = list({i for p in payments for i in (p.get("installment_ids") or []) if i})
+        entries = {e["ledger_id"]: e for e in (await F.db.student_ledger.find({"ledger_id": {"$in": lids}}, {"_id": 0}).to_list(200000) if lids else [])}
+        smap = await _students_by_id({p["student_id"] for p in payments})
+        names = await _user_names([p.get("collected_by") for p in payments])
+        for p in payments:
+            s = smap.get(p["student_id"]) or {}
+            if not F._rpt_student_ok(s, class_name, section):
+                continue
+            base = {"payment_id": p.get("receipt_number", ""), "date": str(p.get("payment_date", ""))[:10],
+                    "admission_number": s.get("admission_number", ""), "student_name": f"{s.get('first_name', '')} {s.get('last_name', '')}".strip(),
+                    "class_section": F._rpt_class_section(s), "collect_by": names.get(p.get("collected_by"), p.get("collected_by") or ""),
+                    "payment_mode": F._payment_mode_text(p), "_mode": F._payment_mode_label(p.get("payment_method")),
+                    "_class": s.get("class_name") or "", "status": "Paid"}
+            reversed_ids = set(p.get("reversed_ledger_ids") or [])
+            linked = [entries[i] for i in (p.get("installment_ids") or []) if i in entries]
+            if not linked:
+                if not (fee_component or fee_month):
+                    rows.append({**base, "fee_type": "Fees", "_fee": "Fees", "paid_amount": _money(p.get("amount")), "discount": 0.0, "fine": 0.0,
+                                 "total": _money(p.get("amount"))})
+                continue
+            for e in linked:
+                if e["ledger_id"] in reversed_ids or not _ledger_filter(fee_component, fee_month, e):
+                    continue
+                allocs = e.get("payment_allocations") or []
+                if allocs:
+                    amt = round(sum(_money(a.get("amount")) for a in allocs if a.get("payment_id") == p["payment_id"]), 2)
+                else:                                   # fees paid before allocations were recorded
+                    amt = _money(e.get("net_amount")) if (e.get("status") == "paid" and e.get("payment_id") == p["payment_id"]) else 0.0
+                if amt <= 0.005:
+                    continue
+                d, f = share(e, amt)
+                rows.append({**base, "fee_type": _fee_line_label(e), "_fee": F._category_label(e), "paid_amount": amt, "discount": d, "fine": f,
+                             "total": round(amt + d - f, 2)})
+
+    if want in ("unpaid", "all") and not collected_by and not payment_method:
+        q: dict = {"status": {"$in": ["pending", "overdue", "partially_paid"]}}
+        if academic_year:
+            q["academic_year"] = academic_year
+        if duration and duration != "all_time":
+            rs, re_ = F._duration_range(duration, start_date, end_date)
+            q["due_date"] = {"$gte": rs, "$lte": re_}
+        if student_id:
+            q["student_id"] = student_id
+        owing = [e for e in await F.db.student_ledger.find(q, {"_id": 0}).to_list(200000) if _ledger_filter(fee_component, fee_month, e)]
+        smap = await _students_by_id({e["student_id"] for e in owing})
+        for e in owing:
+            s = smap.get(e["student_id"]) or {}
+            if not s.get("is_active", True) or not F._rpt_student_ok(s, class_name, section):
+                continue
+            gross, disc, fine = _money(e.get("gross_amount")), _money(e.get("concession_amount")), _money(e.get("late_fee_applied"))
+            net = _money(e.get("net_amount")) if e.get("net_amount") is not None else round(gross - disc + fine, 2)
+            bal = round(net - _money(e.get("amount_paid")), 2)
+            if bal <= 0.005:
+                continue
+            d, f = share(e, bal)
+            rows.append({"payment_id": "UNPAID", "date": str(e.get("due_date") or "")[:10], "admission_number": s.get("admission_number", ""),
+                         "student_name": f"{s.get('first_name', '')} {s.get('last_name', '')}".strip(), "class_section": F._rpt_class_section(s),
+                         "fee_type": _fee_line_label(e), "collect_by": "—", "payment_mode": "—", "paid_amount": 0.0, "discount": d, "fine": f,
+                         "total": round(bal + d - f, 2), "_mode": "—", "_class": s.get("class_name") or "", "_fee": F._category_label(e),
+                         "status": "Unpaid", "balance": bal})
+
+    rows.sort(key=lambda r: (r["date"], r["payment_id"]), reverse=True)
+    return _with_subtotals(
+        rows, group_by,
+        {"date": lambda r: r["date"], "class": lambda r: r["_class"] + "|" + r["class_section"], "fee_type": lambda r: r["_fee"],
+         "collected_by": lambda r: r["collect_by"], "payment_mode": lambda r: r["_mode"], "student": lambda r: r["student_name"] + "|" + r["admission_number"]},
+        {"date": lambda k: k or "No date", "class": lambda k: k.split("|")[1] or "No class", "fee_type": lambda k: k,
+         "collected_by": lambda k: k or "—", "payment_mode": lambda k: k, "student": lambda k: k.split("|")[0]},
+        PAY_FIELDS, ["paid_amount", "discount", "fine", "total"], "student_name")
+
+
+@F.router.get("/fees/reports/collectors")
+async def report_collectors(request: F.Request):
+    """The people who have collected fees (for the Collect By filter)."""
+    await F.require_roles(F.UserRole.ADMIN, F.UserRole.ACCOUNTANT)(request)
+    # everyone who can collect fees (admins and accountants, by name) plus anyone who has collected a payment before
+    staff = await F.db.users.find({"role": {"$in": ["admin", "accountant"]}}, {"_id": 0, "user_id": 1}).to_list(10000)
+    ids = list({*(i for i in await F.db.fee_payments.distinct("collected_by") if i), *(u["user_id"] for u in staff)})
+    names = await _user_names(ids)
+    roles = {u["user_id"]: u.get("role") for u in await F.db.users.find({"user_id": {"$in": ids}}, {"_id": 0, "user_id": 1, "role": 1}).to_list(10000)}
+    return sorted(({"user_id": i, "name": names.get(i, i), "role": roles.get(i) or ""} for i in ids), key=lambda x: x["name"].lower())
 
 
 # ── Columns + routes ──────────────────────────────────────────────────────────────────────────────
@@ -554,9 +761,16 @@ ENTRY_COLUMNS = [
     ("Mode", "payment_mode", _S, "L"), ("Reference", "reference", _S, "L"), ("Amount (Rs.)", "amount", _I, "R"), ("Status", "status", _S, "C"),
 ]
 GROUP_COLUMNS = [("Group", "group", _S, "L"), ("Entries", "entries", _S, "C"), ("Amount (Rs.)", "amount", _I, "R"), ("Share", "share", _S, "C")]
-BALANCE_MONTH_COLUMNS = [
-    ("Month", "month", _S, "C"), ("Income (Rs.)", "income", _I, "R"), ("Expense (Rs.)", "expense", _I, "R"),
-    ("Net (Rs.)", "net", _I, "R"), ("Running Balance (Rs.)", "cumulative", _N, "R"),
+DUE_FEE_COLUMNS = [
+    ("Admission No.", "admission_number", _S, "L"), ("Student Name", "student_name", _S, "L"), ("Class", "class_section", _S, "L"),
+    ("Fee Type", "fee_type", _S, "L"), ("Total Fee (Rs.)", "total_fee", _I, "R"), ("Paid Amount (Rs.)", "paid", _I, "R"),
+    ("Discount (Rs.)", "discount", _I, "R"), ("Fine (Rs.)", "fine", _I, "R"), ("Balance Due (Rs.)", "balance", _I, "R"),
+]
+PAYMENT_COLUMNS = [
+    ("Payment ID", "payment_id", _S, "L"), ("Date", "date", _D, "C"), ("Admission No.", "admission_number", _S, "L"),
+    ("Student Name", "student_name", _S, "L"), ("Class", "class_section", _S, "L"), ("Fee Type", "fee_type", _S, "L"),
+    ("Collect By", "collect_by", _S, "L"), ("Payment Mode", "payment_mode", _S, "L"), ("Paid Amount (Rs.)", "paid_amount", _I, "R"),
+    ("Discount (Rs.)", "discount", _I, "R"), ("Fine (Rs.)", "fine", _I, "R"), ("Total (Rs.)", "total", _I, "R"),
 ]
 PAYROLL_COLUMNS = [
     ("Month", "month", _S, "C"), ("Employee", "employee_name", _S, "L"), ("Designation", "designation", _S, "L"),
@@ -619,9 +833,8 @@ def register():
                          _balance_statement_rows, "balance-statement", title_fn=_student_title)
     F._add_report_routes("income", "Income Report", ENTRY_COLUMNS, _income_rows, "income-report")
     F._add_report_routes("income-group", "Income Group Report", GROUP_COLUMNS, _income_group_rows, "income-group-report")
-    F._add_report_routes("expense", "Expense Report", ENTRY_COLUMNS, _expense_rows, "expense-report")
-    F._add_report_routes("expense-group", "Expense Group Report", GROUP_COLUMNS, _expense_group_rows, "expense-group-report")
-    F._add_report_routes("income-expense", "Income Expense Balance Report", BALANCE_MONTH_COLUMNS, _income_expense_rows, "income-expense-balance")
+    F._add_report_routes("due-fees", "Due Fees Report", DUE_FEE_COLUMNS, _due_fees_rows, "due-fees-report")
+    F._add_report_routes("payment", "Payment Report", PAYMENT_COLUMNS, _payment_rows, "payment-report")
     F._add_report_routes("payroll", "Payroll Report", PAYROLL_COLUMNS, _payroll_rows, "payroll-report")
 
 

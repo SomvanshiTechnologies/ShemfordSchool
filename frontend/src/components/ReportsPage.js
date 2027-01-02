@@ -1,7 +1,7 @@
 ﻿import React, { useState, useEffect } from 'react';
 import api from '../lib/api';
 import { useSession } from '../contexts/SessionContext';
-import SessionDatePicker from './SessionDatePicker';
+import ReportDatePicker from './ReportDatePicker';
 import { previewReportInTab } from '../lib/preview';
 import { fmtPaymentMethod } from '../lib/paymentMethods';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from './ui/card';
@@ -173,7 +173,8 @@ const ReportsPage = () => {
     setLoading(true);
     try {
       const params = {};
-      if (viewSession) params.academic_year = viewSession;
+      // a chosen date range is not tied to the session being viewed: the dates alone decide what is shown
+      if (viewSession) params.academic_year = (startDate || endDate) ? 'all' : viewSession;
       if (startDate) params.start_date = startDate;
       if (endDate) params.end_date = endDate;
 
@@ -293,17 +294,17 @@ const ReportsPage = () => {
                 <div className="flex flex-col sm:flex-row gap-3 sm:gap-4 sm:items-end flex-wrap">
                   <div className="space-y-2 w-full sm:w-auto">
                     <Label>Start Date</Label>
-                    <SessionDatePicker value={startDate} onChange={setStartDate} data-testid="start-date" />
+                    <ReportDatePicker value={startDate} onChange={setStartDate} data-testid="start-date" />
                   </div>
                   <div className="space-y-2 w-full sm:w-auto">
                     <Label>End Date</Label>
-                    <SessionDatePicker value={endDate} onChange={setEndDate} data-testid="end-date" />
+                    <ReportDatePicker value={endDate} onChange={setEndDate} data-testid="end-date" />
                   </div>
                   <Button className="w-full sm:w-auto" onClick={fetchFinancialReport} disabled={loading} data-testid="generate-financial-btn">
                     {loading ? 'Loading...' : 'Generate Report'}
                   </Button>
                   <div className="flex gap-2 w-full sm:w-auto [&>button]:flex-1 sm:[&>button]:flex-none">
-                    <Button variant="outline" size="sm" onClick={() => downloadReport('/reports/financial/export', { format: 'pdf', ...(viewSession && { academic_year: viewSession }), ...(startDate && { start_date: startDate }), ...(endDate && { end_date: endDate }) }, 'financial-report.pdf')} data-testid="export-financial-pdf">
+                    <Button variant="outline" size="sm" onClick={() => downloadReport('/reports/financial/export', { format: 'pdf', ...(viewSession && { academic_year: (startDate || endDate) ? 'all' : viewSession }), ...(startDate && { start_date: startDate }), ...(endDate && { end_date: endDate }) }, 'financial-report.pdf')} data-testid="export-financial-pdf">
                       <Download className="h-4 w-4 mr-1" /> PDF
                     </Button>
                     <Button variant="outline" size="sm" onClick={previewFinancialExcel} data-testid="export-financial-excel">
@@ -540,15 +541,15 @@ const ReportsPage = () => {
                   </div>
                   <div className="space-y-2">
                     <Label>Single Date</Label>
-                    <SessionDatePicker value={attDate} onChange={(v) => { setAttDate(v); if (v) { setAttStartDate(''); setAttEndDate(''); }}} data-testid="att-date" />
+                    <ReportDatePicker value={attDate} onChange={(v) => { setAttDate(v); if (v) { setAttStartDate(''); setAttEndDate(''); }}} data-testid="att-date" />
                   </div>
                   <div className="space-y-2 w-full sm:w-auto">
                     <Label>Start Date</Label>
-                    <SessionDatePicker value={attStartDate} onChange={(v) => { setAttStartDate(v); setAttDate(''); }} data-testid="att-start-date" />
+                    <ReportDatePicker value={attStartDate} onChange={(v) => { setAttStartDate(v); setAttDate(''); }} data-testid="att-start-date" />
                   </div>
                   <div className="space-y-2 w-full sm:w-auto">
                     <Label>End Date</Label>
-                    <SessionDatePicker value={attEndDate} onChange={(v) => { setAttEndDate(v); setAttDate(''); }} data-testid="att-end-date" />
+                    <ReportDatePicker value={attEndDate} onChange={(v) => { setAttEndDate(v); setAttDate(''); }} data-testid="att-end-date" />
                   </div>
                   <Button onClick={fetchAttendanceReport} disabled={loading} data-testid="generate-attendance-btn">
                     {loading ? 'Loading...' : 'Generate Report'}

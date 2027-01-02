@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import api from '../lib/api';
 import { getCached, setCached } from '../lib/pageCache';
 
@@ -33,10 +33,94 @@ import {
   SelectValue,
 } from './ui/select';
 import { toast } from 'sonner';
-import { Plus, Bell, Search, Megaphone, Loader2, X, Trash2, Pencil } from 'lucide-react';
+import { Plus, Bell, Search, Megaphone, Loader2, X, Trash2, Pencil, Paperclip } from 'lucide-react';
 import { Checkbox } from './ui/checkbox';
 import { formatDateTime } from '../lib/utils';
 import { VoiceNotePlayer, VoiceNoteRecorder, useVoiceRecorder } from './VoiceNote';
+import AttachmentViewer, { AttachmentChips } from './AttachmentViewer';
+
+// Pictures and PDFs that go with an announcement (up to 5, 10 MB each). The people it is sent to can view and zoom them but not download.
+const ATTACH_OK = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'application/pdf'];
+const ATTACH_MAX = 5;
+const fileSize = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+
+// Checks what was picked against the type / size / count rules; says why anything is left out.
+const acceptFiles = (picked, haveCount) => {
+  const ok = [];
+  picked.forEach((f) => {
+    if (!ATTACH_OK.includes(f.type)) { toast.error(`${f.name}: only pictures (JPG, PNG, WebP, GIF) and PDF files can be attached`); return; }
+    if (f.size > 10 * 1024 * 1024) { toast.error(`${f.name} is larger than 10 MB`); return; }
+    if (haveCount + ok.length >= ATTACH_MAX) { toast.error(`At most ${ATTACH_MAX} files can be attached`); return; }
+    ok.push(f);
+  });
+  return ok;
+};
+
+// Files section of the create / edit dialogs: what is already attached (can be removed) and what has just been picked.
+const AttachmentPicker = ({ existing = [], files, onAdd, onRemoveNew, onRemoveExisting }) => {
+  const input = useRef(null);
+  return (
+    <div className="space-y-2" data-testid="attachment-picker">
+      <div className="flex items-center justify-between gap-2">
+        <Label className="text-xs text-muted-foreground">Files <span className="font-normal">(pictures or PDF, up to {ATTACH_MAX}, 10 MB each)</span></Label>
+        <Button type="button" size="sm" variant="outline" className="h-7 text-xs shrink-0" onClick={() => input.current?.click()} data-testid="add-file-btn">
+          <Paperclip className="h-3 w-3 mr-1" /> Add file
+        </Button>
+      </div>
+      <input ref={input} type="file" multiple accept={ATTACH_OK.join(',')} className="hidden" data-testid="attachment-input"
+        onChange={(e) => { onAdd(Array.from(e.target.files || [])); e.target.value = ''; }} />
+      {(existing.length > 0 || files.length > 0) && (
+        <ul className="space-y-1">
+          {existing.map((f) => (
+            <li key={f.file_id} className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs">
+              <span className="truncate">{f.name} <span className="text-slate-400">· {fileSize(f.size)}</span></span>
+              <button type="button" className="text-red-600 hover:underline shrink-0" onClick={() => onRemoveExisting(f.file_id)} data-testid={`remove-file-${f.file_id}`}>Remove</button>
+            </li>
+          ))}
+          {files.map((f, i) => (
+            <li key={`${f.name}-${i}`} className="flex items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs">
+              <span className="truncate">{f.name} <span className="text-slate-400">· {fileSize(f.size)} · new</span></span>
+              <button type="button" className="text-red-600 hover:underline shrink-0" onClick={() => onRemoveNew(i)}>Remove</button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+};
+
+// Uploads the picked files to an announcement; returns the names of any that failed.
+const uploadFiles = async (announcementId, files) => {
+  const failed = [];
+  for (const f of files) {
+    try {
+      const fd = new FormData();
+      fd.append('file', f, f.name);
+      await api.post(`/announcements/${announcementId}/attachments`, fd, { headers: { 'Content-Type': 'multipart/form-data' } });
+    } catch (err) {
+      failed.push(`${f.name} (${err.response?.data?.detail || 'failed'})`);
+    }
+  }
+  return failed;
+};
+
+// Section choice shown under a class choice: "All sections" or one section of that class. 11th / 12th are streams, not sections, so
+// they are not offered a section (the whole class is addressed).
+const SectionPicker = ({ classes, className, value, onChange }) => {
+  const cls = (classes || []).find((c) => (c.name || c) === className);
+  const isStream = /^(class\s*)?(11|12)(th)?$/i.test(String(className || '').trim());
+  const sections = (cls?.sections || []).map((s) => (typeof s === 'string' ? s : s.section_name)).filter(Boolean);
+  if (!className || isStream || sections.length === 0) return null;
+  return (
+    <Select value={value || '__all'} onValueChange={(v) => onChange(v === '__all' ? '' : v)}>
+      <SelectTrigger data-testid="announcement-section"><SelectValue placeholder="All sections" /></SelectTrigger>
+      <SelectContent>
+        <SelectItem value="__all">All sections</SelectItem>
+        {sections.map((sec) => <SelectItem key={sec} value={sec}>Section {sec}</SelectItem>)}
+      </SelectContent>
+    </Select>
+  );
+};
 
 const AnnouncementsPage = () => {
   const { user, isAdmin, isTeacher } = useAuth();
@@ -51,13 +135,20 @@ const AnnouncementsPage = () => {
 
   // the audience the announcement had when the edit dialog opened: it is only sent back if the admin changes it
   const [editInitialAudience, setEditInitialAudience] = useState('');
+  // files: picked in the create form / in the edit dialog, the ones the edit dialog will take off, and the one being viewed
+  const [newFiles, setNewFiles] = useState([]);
+  const [editNewFiles, setEditNewFiles] = useState([]);
+  const [editRemovedFiles, setEditRemovedFiles] = useState([]);
+  const [viewer, setViewer] = useState(null);      // { announcementId, file }
   const audienceKey = (f) => JSON.stringify({
-    t: f.target_type || 'all', v: f.target_value || '',
+    t: f.target_type || 'all', v: f.target_value || '', s: f.target_section || '',
     a: (Array.isArray(f.target_audiences) ? [...f.target_audiences] : []).sort(),
   });
 
   const openEdit = (a) => {
     setEditInitialAudience(audienceKey(a));
+    setEditNewFiles([]);
+    setEditRemovedFiles([]);
     setEditTarget(a);
     setDiscardExistingVoice(false);
     setEditForm({
@@ -66,6 +157,7 @@ const AnnouncementsPage = () => {
       priority: a.priority || 'normal',
       target_type: a.target_type || 'all',
       target_value: a.target_value || '',
+      target_section: a.target_section || '',
       target_audiences: Array.isArray(a.target_audiences) ? a.target_audiences : [],
     });
   };
@@ -88,9 +180,9 @@ const AnnouncementsPage = () => {
       if (audienceKey(editForm) !== editInitialAudience) {
         const audiences = Array.isArray(editForm.target_audiences) ? editForm.target_audiences : [];
         const cls = editForm.target_type === 'class' ? String(editForm.target_value || '').trim() : '';
-        if (cls) Object.assign(payload, { target_type: 'class', target_value: cls, target_audiences: audiences.length ? audiences : null });
-        else if (audiences.length === 0) Object.assign(payload, { target_type: 'all', target_value: null, target_audiences: null });
-        else Object.assign(payload, { target_type: 'audience', target_value: null, target_audiences: audiences });
+        if (cls) Object.assign(payload, { target_type: 'class', target_value: cls, target_section: editForm.target_section || null, target_audiences: audiences.length ? audiences : null });
+        else if (audiences.length === 0) Object.assign(payload, { target_type: 'all', target_value: null, target_section: null, target_audiences: null });
+        else Object.assign(payload, { target_type: 'audience', target_value: null, target_section: null, target_audiences: audiences });
       }
       // If admin explicitly discarded the existing voice note, clear the link.
       // The eventual new-upload (below) will overwrite this with the fresh id.
@@ -116,6 +208,13 @@ const AnnouncementsPage = () => {
         }
       }
 
+      // files: the ones taken off first, then the newly picked ones
+      const fileProblems = [];
+      for (const id of editRemovedFiles) {
+        try { await api.delete(`/announcements/${editTarget.announcement_id}/attachments/${id}`); } catch { fileProblems.push('a file could not be removed'); }
+      }
+      if (editNewFiles.length) fileProblems.push(...(await uploadFiles(editTarget.announcement_id, editNewFiles)));
+      if (fileProblems.length) toast.error(`Announcement updated, but: ${fileProblems.join('; ')}`);
       toast.success('Announcement updated');
       editVoice.discard();
       setDiscardExistingVoice(false);
@@ -156,6 +255,7 @@ const AnnouncementsPage = () => {
     content: '',
     target_type: 'all',
     target_value: '',
+    target_section: '',
     target_audiences: [],
     use_class_filter: false,
     priority: 'normal',
@@ -280,7 +380,7 @@ const AnnouncementsPage = () => {
         case 'specific_student':
           return value ? { target_type: 'user', target_value: value, target_audiences: null } : null;
         case 'specific_class':
-          return value ? { target_type: 'class', target_value: value, target_audiences: null } : null;
+          return value ? { target_type: 'class', target_value: value, target_section: f.target_section || null, target_audiences: null } : null;
         case 'all':
         default:
           return { target_type: 'all', target_value: null, target_audiences: null };
@@ -291,7 +391,7 @@ const AnnouncementsPage = () => {
     const audiences = Array.isArray(f.target_audiences) ? f.target_audiences : [];
     const cls = f.use_class_filter ? value : '';
     if (cls) {
-      return { target_type: 'class', target_value: cls, target_audiences: audiences.length ? audiences : null };
+      return { target_type: 'class', target_value: cls, target_section: f.target_section || null, target_audiences: audiences.length ? audiences : null };
     }
     if (audiences.length === 0 || audiences.length === audienceOptionsFor(f.announcement_type).length) {
       return { target_type: 'all', target_value: null, target_audiences: null };
@@ -332,7 +432,12 @@ const AnnouncementsPage = () => {
         }
       }
 
+      if (newFiles.length && annId) {
+        const failed = await uploadFiles(annId, newFiles);
+        if (failed.length) toast.error(`Announcement posted, but these files were not attached: ${failed.join('; ')}`);
+      }
       toast.success('Announcement posted');
+      setNewFiles([]);
       setShowAddDialog(false);
       voice.discard();
       setFormData({ title: '', content: '', target_type: 'all', target_value: '', target_audiences: [], use_class_filter: false, priority: 'normal', announcement_type: activeCategory, target_mode: 'all' });
@@ -369,7 +474,7 @@ const AnnouncementsPage = () => {
     const { target_type, target_value, target_audiences } = announcement;
     const audiences = Array.isArray(target_audiences) ? target_audiences : [];
     if (target_type === 'class') {
-      const cls = `Class ${target_value}`;
+      const cls = `Class ${target_value}${announcement.target_section ? ` · Section ${announcement.target_section}` : ''}`;
       return audiences.length ? `${cls} · ${audiences.map(audienceLabel).join(', ')}` : cls;
     }
     if (target_type === 'department') return `Dept: ${target_value}`;
@@ -524,14 +629,17 @@ const AnnouncementsPage = () => {
                         </SelectContent>
                       </Select>
                       {formData.target_mode === 'specific_class' && (
-                        <Select value={formData.target_value} onValueChange={(v) => setFormData(f => ({ ...f, target_value: v }))}>
-                          <SelectTrigger><SelectValue placeholder="Select class" /></SelectTrigger>
-                          <SelectContent side="bottom" avoidCollisions={false} className="max-h-[220px]">
-                            {classes.map((c) => (
-                              <SelectItem key={c.name} value={c.name}>Class {c.name}</SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
+                        <>
+                          <Select value={formData.target_value} onValueChange={(v) => setFormData(f => ({ ...f, target_value: v, target_section: '' }))}>
+                            <SelectTrigger><SelectValue placeholder="Select class" /></SelectTrigger>
+                            <SelectContent side="bottom" avoidCollisions={false} className="max-h-[220px]">
+                              {classes.map((c) => (
+                                <SelectItem key={c.name} value={c.name}>Class {c.name}</SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                          <SectionPicker classes={classes} className={formData.target_value} value={formData.target_section} onChange={(v) => setFormData(f => ({ ...f, target_section: v }))} />
+                        </>
                       )}
                       {formData.target_mode === 'specific_student' && (
                         <Select value={formData.target_value} onValueChange={(v) => setFormData(f => ({ ...f, target_value: v }))}>
@@ -596,19 +704,22 @@ const AnnouncementsPage = () => {
                           Limit to a specific class
                         </label>
                         {formData.use_class_filter && (
-                          <Select
-                            value={formData.target_value}
-                            onValueChange={(value) => setFormData({ ...formData, target_value: value })}
-                          >
-                            <SelectTrigger>
-                              <SelectValue placeholder="Select class" />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {classes.map((cls) => (
-                                <SelectItem key={cls.name} value={cls.name}>Class {cls.name}</SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
+                          <>
+                            <Select
+                              value={formData.target_value}
+                              onValueChange={(value) => setFormData({ ...formData, target_value: value, target_section: '' })}
+                            >
+                              <SelectTrigger>
+                                <SelectValue placeholder="Select class" />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {classes.map((cls) => (
+                                  <SelectItem key={cls.name} value={cls.name}>Class {cls.name}</SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                            <SectionPicker classes={classes} className={formData.target_value} value={formData.target_section} onChange={(v) => setFormData(f => ({ ...f, target_section: v }))} />
+                          </>
                         )}
                       </div>
                     </>
@@ -631,6 +742,8 @@ const AnnouncementsPage = () => {
                     </Select>
                   </div>
                   <VoiceNoteRecorder voice={voice} />
+                  <AttachmentPicker files={newFiles} onAdd={(picked) => setNewFiles((cur) => [...cur, ...acceptFiles(picked, cur.length)])}
+                    onRemoveNew={(i) => setNewFiles((cur) => cur.filter((_, k) => k !== i))} onRemoveExisting={() => {}} />
                 </div>
                 <DialogFooter>
                   <Button type="button" variant="outline" onClick={() => setShowAddDialog(false)}>Cancel</Button>
@@ -749,6 +862,7 @@ const AnnouncementsPage = () => {
               </CardHeader>
               <CardContent>
                 <p className="text-muted-foreground mb-4 whitespace-pre-wrap">{announcement.content}</p>
+                <AttachmentChips attachments={announcement.attachments} onOpen={(f) => setViewer({ announcementId: announcement.announcement_id, file: f })} />
                 {announcement.voice_note_id && (
                   <VoiceNotePlayer
                     url={`/api/media/voice-notes/${announcement.voice_note_id}`}
@@ -763,6 +877,8 @@ const AnnouncementsPage = () => {
           ))}
         </div>
       )}
+
+      <AttachmentViewer announcementId={viewer?.announcementId} file={viewer?.file || null} onClose={() => setViewer(null)} />
 
       {/* ── Delete Confirmation Dialog ───────────────────────────────────── */}
       <Dialog open={!!deleteTarget} onOpenChange={(open) => !open && !deleting && setDeleteTarget(null)}>
@@ -792,7 +908,7 @@ const AnnouncementsPage = () => {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Edit Announcement</DialogTitle>
-            <DialogDescription>Update title, content, audience, or priority.</DialogDescription>
+            <DialogDescription>Update title, content, audience, priority, or the attached files.</DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
             <div className="space-y-1">
@@ -851,22 +967,25 @@ const AnnouncementsPage = () => {
                   <label className="flex items-center gap-2 text-sm cursor-pointer">
                     <Checkbox
                       checked={editForm.target_type === 'class'}
-                      onCheckedChange={(v) => setEditForm(f => ({ ...f, target_type: v ? 'class' : 'all', target_value: v ? f.target_value : '' }))}
+                      onCheckedChange={(v) => setEditForm(f => ({ ...f, target_type: v ? 'class' : 'all', target_value: v ? f.target_value : '', target_section: v ? f.target_section : '' }))}
                     />
                     Limit to a specific class
                   </label>
                   {editForm.target_type === 'class' && (
-                    <Select
-                      value={editForm.target_value}
-                      onValueChange={(v) => setEditForm({ ...editForm, target_value: v })}
-                    >
-                      <SelectTrigger><SelectValue placeholder="Select class" /></SelectTrigger>
-                      <SelectContent>
-                        {classes.map((c) => (
-                          <SelectItem key={c.name || c} value={c.name || c}>Class {c.name || c}</SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
+                    <>
+                      <Select
+                        value={editForm.target_value}
+                        onValueChange={(v) => setEditForm({ ...editForm, target_value: v, target_section: '' })}
+                      >
+                        <SelectTrigger><SelectValue placeholder="Select class" /></SelectTrigger>
+                        <SelectContent>
+                          {classes.map((c) => (
+                            <SelectItem key={c.name || c} value={c.name || c}>Class {c.name || c}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                      <SectionPicker classes={classes} className={editForm.target_value} value={editForm.target_section} onChange={(v) => setEditForm(f => ({ ...f, target_section: v }))} />
+                    </>
                   )}
                 </div>
               </>
@@ -913,6 +1032,15 @@ const AnnouncementsPage = () => {
                 </div>
               )}
               <VoiceNoteRecorder voice={editVoice} />
+            </div>
+            <div className="pt-2 border-t">
+              <AttachmentPicker
+                existing={(editTarget?.attachments || []).filter((f) => !editRemovedFiles.includes(f.file_id))}
+                files={editNewFiles}
+                onAdd={(picked) => setEditNewFiles((cur) => [...cur, ...acceptFiles(picked, (editTarget?.attachments || []).filter((f) => !editRemovedFiles.includes(f.file_id)).length + cur.length)])}
+                onRemoveNew={(i) => setEditNewFiles((cur) => cur.filter((_, k) => k !== i))}
+                onRemoveExisting={(id) => setEditRemovedFiles((cur) => [...cur, id])} />
+              {editRemovedFiles.length > 0 && <p className="text-[11px] text-red-600 mt-1">{editRemovedFiles.length} file{editRemovedFiles.length === 1 ? '' : 's'} will be removed when you save.</p>}
             </div>
           </div>
           <DialogFooter>

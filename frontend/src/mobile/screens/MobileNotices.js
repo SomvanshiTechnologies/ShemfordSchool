@@ -10,6 +10,7 @@ import {
 import {
   VoiceNotePlayer, VoiceNoteRecorder, useVoiceRecorder,
 } from '../../components/VoiceNote';
+import AttachmentViewer, { AttachmentChips } from '../../components/AttachmentViewer';
 
 // ─── Shared bits ───────────────────────────────────────────────────────────
 
@@ -296,7 +297,9 @@ export default MobileNotices;
 
 // ─── Announcement card ─────────────────────────────────────────────────────
 
-const AnnouncementCard = ({ announcement: a, canManage, onEdit, onDelete }) => (
+const AnnouncementCard = ({ announcement: a, canManage, onEdit, onDelete }) => {
+  const [fileOpen, setFileOpen] = useState(null);
+  return (
   <div style={{background:'#FFF',border:'1px solid rgba(0,0,0,0.04)',borderRadius:14,padding:12,marginBottom:10,boxShadow:'0 1px 3px rgba(0,0,0,0.04)'}}>
     <div style={{display:'flex',alignItems:'flex-start',justifyContent:'space-between',gap:8,marginBottom:6}}>
       <div style={{display:'flex',alignItems:'center',gap:6,minWidth:0,flex:1}}>
@@ -312,6 +315,8 @@ const AnnouncementCard = ({ announcement: a, canManage, onEdit, onDelete }) => (
       </p>
     )}
 
+    <AttachmentChips attachments={a.attachments} onOpen={(f) => setFileOpen(f)} />
+    <AttachmentViewer announcementId={a.announcement_id} file={fileOpen} onClose={() => setFileOpen(null)} />
     {a.voice_note_id && (
       <div style={{marginBottom:8}}>
         <VoiceNotePlayer url={`/api/media/voice-notes/${a.voice_note_id}`} />
@@ -341,7 +346,8 @@ const AnnouncementCard = ({ announcement: a, canManage, onEdit, onDelete }) => (
       )}
     </div>
   </div>
-);
+  );
+};
 
 // ─── Compose / Edit sheet ──────────────────────────────────────────────────
 

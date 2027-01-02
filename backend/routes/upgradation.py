@@ -172,8 +172,9 @@ async def _validate_upgrade_target(student: dict, to_class: str, to_section: str
         section_info = next((s for s in cls.get("sections", []) if s["section_name"] == to_section), None)
         if not section_info:
             raise HTTPException(status_code=400, detail=f"Section '{to_section}' not in {to_class}")
+        # the student being upgraded does not take a second seat when they stay in the same class and section
         current_count = await db.students.count_documents(
-            {"class_name": to_class, "section": to_section, "is_active": True}
+            {"class_name": to_class, "section": to_section, "is_active": True, "student_id": {"$ne": student.get("student_id")}}
         )
         capacity = section_info.get("capacity", 40)
         if current_count >= capacity and not allow_capacity_override:

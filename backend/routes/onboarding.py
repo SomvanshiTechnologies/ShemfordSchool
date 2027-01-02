@@ -41,6 +41,30 @@ def needs_stream(class_name: str) -> bool:
 # Step 1: Start application
 # ─────────────────────────────────────────────────────────────────────────────
 
+async def _resolve_sibling(user: dict, is_sibling, sibling_student_id, parent_email):
+    """The sibling choice of an admission -> (is_sibling, sibling_student_id). Rules: an accountant needs the discount switch; a
+    given sibling (internal id or admission number, this session's or an earlier one's, active or not) must exist; with none given
+    a sibling is looked for by parent e-mail, and the discount is honoured even when no record can be linked."""
+    is_sibling = bool(is_sibling)
+    sibling_student_id = str(sibling_student_id).strip() if sibling_student_id else None
+    if user["role"] == UserRole.ACCOUNTANT and not can_give_discount(user) and (is_sibling or sibling_student_id):
+        raise HTTPException(status_code=403, detail="Giving discounts is switched off for your account. Ask an admin to enable it.")
+    if not is_sibling:
+        return False, None
+    if sibling_student_id:
+        sibling = await db.students.find_one(
+            {"$or": [{"student_id": sibling_student_id}, {"admission_number": sibling_student_id}]}, {"_id": 0})
+        if not sibling:
+            raise HTTPException(status_code=400, detail="Sibling student not found. Search by name or admission number and pick the student from the list.")
+        return True, sibling["student_id"]
+    if parent_email:
+        sibling = (await db.students.find_one({"parent_email": parent_email, "is_active": True}, {"_id": 0})
+                   or await db.students.find_one({"parent_email": parent_email}, {"_id": 0}))
+        if sibling:
+            return True, sibling["student_id"]
+    return True, None
+
+
 @router.post("/onboarding/start")
 async def start_onboarding(request: Request):
     user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
@@ -139,21 +163,8 @@ async def start_onboarding(request: Request):
                     detail="An active onboarding application already exists for this student (started by another user)"
                 )
 
-    # Sibling check: if sibling_student_id provided, verify it exists
-    is_sibling = body.get("is_sibling", False)
-    sibling_student_id = body.get("sibling_student_id")
-    if is_sibling and sibling_student_id:
-        sibling = await db.students.find_one({"student_id": sibling_student_id, "is_active": True}, {"_id": 0})
-        if not sibling:
-            raise HTTPException(status_code=400, detail="Sibling student not found")
-    elif is_sibling and not sibling_student_id and body.get("parent_email"):
-        # Best-effort: auto-link to an existing sibling by parent email.
-        sibling = await db.students.find_one({"parent_email": body["parent_email"], "is_active": True}, {"_id": 0})
-        if sibling:
-            sibling_student_id = sibling["student_id"]
-        # Do NOT reset is_sibling when no match is found. The admin explicitly
-        # marked this student as a sibling (the ID is optional / auto-detected),
-        # so honor the discount even when we can't link a specific record.
+    # Sibling check (the discount is honoured even when no record can be linked)
+    is_sibling, sibling_student_id = await _resolve_sibling(user, body.get("is_sibling", False), body.get("sibling_student_id"), body.get("parent_email"))
 
     app_obj = OnboardingApplication(
         **{k: v for k, v in body.items() if k not in ("is_sibling", "sibling_student_id")},
@@ -221,7 +232,7 @@ async def cancel_onboarding(onboarding_id: str, request: Request):
 
 @router.put("/onboarding/{onboarding_id}/class")
 async def set_onboarding_class(onboarding_id: str, request: Request):
-    await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
+    user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
     body = await request.json()
 
     app = await db.onboarding.find_one({"onboarding_id": onboarding_id}, {"_id": 0})
@@ -291,7 +302,13 @@ async def set_onboarding_class(onboarding_id: str, request: Request):
                    + "Admin can run POST /fees/components/ensure-defaults to auto-create default fees."
         )
 
+    # The sibling tick is on this step of the screen as well, so it is taken from here too (it used to be read only from the
+    # first step, which made a tick on this step do nothing).
     is_sibling = app.get("is_sibling", False)
+    sibling_update = {}
+    if "is_sibling" in body:
+        is_sibling, sib_id = await _resolve_sibling(user, body.get("is_sibling"), body.get("sibling_student_id"), app.get("parent_email"))
+        sibling_update = {"is_sibling": is_sibling, "sibling_student_id": sib_id}
     fee_breakdown = build_admission_fee_breakdown(cfg, is_sibling)
 
     admission_time_fee = round(sum(item["net_amount"] for item in fee_breakdown), 2)
@@ -311,6 +328,7 @@ async def set_onboarding_class(onboarding_id: str, request: Request):
         "admission_time_fee": admission_time_fee,
         "total_annual_fee": round(total_annual, 2),
         "seats_available": capacity - current_count,
+        **sibling_update,
     }
     await db.onboarding.update_one({"onboarding_id": onboarding_id}, {"$set": update})
 

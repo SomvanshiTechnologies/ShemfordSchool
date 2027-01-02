@@ -50,11 +50,11 @@ import {
   TableRow,
 } from './ui/table';
 import { toast } from 'sonner';
-import { Printer, Plus, Search, Upload, Eye, ExternalLink, Edit, GraduationCap, Filter, FileUp, Download, CheckCircle, XCircle, ArrowRight, ArrowLeft, CreditCard, User, BookOpen, KeyRound, RefreshCw, Copy, EyeOff, Loader2, UserX, UserCheck, AlertCircle, ChevronLeft, ChevronRight, MoreVertical } from 'lucide-react';
+import { Printer, Plus, Search, Upload, Eye, ExternalLink, Edit, GraduationCap, Filter, FileUp, Download, CheckCircle, XCircle, ArrowRight, ArrowLeft, CreditCard, User, BookOpen, KeyRound, RefreshCw, Copy, EyeOff, Loader2, UserX, UserCheck, AlertCircle, ChevronLeft, ChevronRight, MoreVertical, Trash2 } from 'lucide-react';
 import {
   DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem,
 } from './ui/dropdown-menu';
-import { useSearchParams } from 'react-router-dom';
+import { useSearchParams, useNavigate } from 'react-router-dom';
 import { DiscountCategoryPicker } from './DiscountCategories';
 import { useAuth } from '../contexts/AuthContext';
 import TransferCertificateDialog from './TransferCertificateDialog';
@@ -87,10 +87,69 @@ const STREAM_SECTIONS = [
   { section_name: 'Humanities', capacity: 999, student_count: 0 },
 ];
 
+// Sibling picker: search by name, admission number or parent (across ALL sessions, including last year's students) and pick
+// the student, instead of typing an internal student ID.
+const SiblingPicker = ({ value, onChange, testId }) => {
+  const [q, setQ] = useState('');
+  const [results, setResults] = useState([]);
+  const [chosen, setChosen] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [searched, setSearched] = useState(false);
+
+  useEffect(() => {
+    const term = q.trim();
+    if (term.length < 2) { setResults([]); setSearched(false); return undefined; }
+    setBusy(true);
+    let live = true;
+    const t = setTimeout(async () => {
+      try {
+        const r = await api.get('/students/sibling-search', { params: { q: term } });
+        if (live) setResults(Array.isArray(r.data) ? r.data : []);
+      } catch { if (live) setResults([]); }
+      if (live) { setSearched(true); setBusy(false); }
+    }, 300);
+    return () => { live = false; clearTimeout(t); };
+  }, [q]);
+
+  const pick = (s) => { setChosen(s); onChange(s.student_id); setQ(''); setResults([]); setSearched(false); };
+  const clear = () => { setChosen(null); onChange(''); };
+
+  if (value) {
+    return (
+      <div className="flex items-center justify-between gap-2 rounded-xl border border-blue-200 bg-white px-3 py-2" data-testid={testId}>
+        <div className="min-w-0 text-sm">
+          {chosen
+            ? <><span className="font-semibold">{chosen.first_name} {chosen.last_name}</span><span className="text-slate-500"> · {chosen.admission_number} · {chosen.class_name}{chosen.section ? ` (${chosen.section})` : ''} · {chosen.academic_year}</span></>
+            : <span className="text-slate-600">Sibling selected: <span className="font-mono text-xs">{value}</span></span>}
+        </div>
+        <button type="button" onClick={clear} className="text-xs font-semibold text-red-600 underline shrink-0">Change</button>
+      </div>
+    );
+  }
+  return (
+    <div className="relative">
+      <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search by name, admission number or parent — leave blank to auto-detect by parent email" data-testid={testId} />
+      {q.trim().length >= 2 && (
+        <div className="absolute z-20 mt-1 w-full max-h-56 overflow-auto rounded-xl border border-slate-200 bg-white shadow-lg">
+          {busy && !results.length ? <div className="px-3 py-2 text-sm text-slate-500">Searching…</div>
+            : !results.length && searched ? <div className="px-3 py-2 text-sm text-slate-500">No student found. Check the spelling, or try the admission number.</div>
+            : results.map((s) => (
+              <button key={s.student_id} type="button" onClick={() => pick(s)} className="w-full text-left px-3 py-2 hover:bg-slate-50 border-b border-slate-100 last:border-0">
+                <div className="text-sm font-medium">{s.first_name} {s.last_name} <span className="text-slate-400 font-normal">· {s.admission_number}</span></div>
+                <div className="text-[11px] text-slate-500">{s.class_name}{s.section ? ` (${s.section})` : ''} · {s.academic_year}{s.is_active === false ? ' · not currently active' : ''}{(s.father_name || s.parent_name) ? ` · ${s.father_name || s.parent_name}` : ''}</div>
+              </button>
+            ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
 const StudentsPage = () => {
   const { user, isAdmin, isAccountant } = useAuth();
   const { viewSession } = useSession();
   const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
   const [students, setStudents] = useState([]);
   const [totalStudents, setTotalStudents] = useState(0);
   const [page, setPage] = useState(1);
@@ -107,6 +166,9 @@ const StudentsPage = () => {
   const [showDeactivateDialog, setShowDeactivateDialog] = useState(false);
   const [tcStudent, setTcStudent] = useState(null);   // student whose Transfer Certificate dialog is open
   const [deactivateTarget, setDeactivateTarget] = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);      // student being permanently deleted
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deleteLoading, setDeleteLoading] = useState(false);
   const [deactivateLoading, setDeactivateLoading] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [showViewDialog, setShowViewDialog] = useState(false);
@@ -164,7 +226,7 @@ const StudentsPage = () => {
   const [onbAdmNo, setOnbAdmNo] = useState('');
   const [onbNextAdmNo, setOnbNextAdmNo] = useState('');
   // Optional discount given at admission (admin only): a fixed rupee amount off the new student's unpaid fees
-  const [onbDiscount, setOnbDiscount] = useState({ category_id: '', mode: 'amount', total: '', reason: '' });   // mode: 'amount' (Rs) | 'percent'
+  const [onbDiscount, setOnbDiscount] = useState({ category_id: '', heads: {}, reason: '' });   // heads: { fee_component: 'amount' }
   const [onbDiscountCategories, setOnbDiscountCategories] = useState([]);
   // discounts: admin, or an accountant an admin has switched "can give discounts" on for
   const canDiscount = isAdmin || (isAccountant && !!user?.can_apply_discount);
@@ -207,28 +269,13 @@ const StudentsPage = () => {
     .map(f => ({ comp: f.fee_component, label: f.label, top: Math.max(0, (f.gross_amount || 0) - (f.sibling_discount_amount || 0)), monthly: false }))
     .concat(onbPerMonth ? [{ comp: 'tuition', label: 'Monthly Fee (Tuition + E-Learning)', monthly: true,
       top: Math.max(0, (onbPerMonth.tuition || 0) - (onbPerMonth.tuition_discount || 0)) }] : []);
-  // ONE total discount (rupees or %) off the whole admission payable; it is shared out over the fee heads in proportion to what
-  // each costs at admission. The monthly head's share is turned into a per-month amount (it then stays off every month).
-  const onbMonthCount = (onbMonths || []).length;
-  const onbHeadPayable = (h) => h.top * (h.monthly ? onbMonthCount : 1);
-  const onbPayableTotal = onbDiscountHeads.reduce((t, h) => t + onbHeadPayable(h), 0);
-  const onbTotalDiscountWanted = (() => {
-    const v = Math.max(0, parseFloat(onbDiscount.total) || 0);
-    const d = onbDiscount.mode === 'percent' ? onbPayableTotal * Math.min(v, 100) / 100 : v;
-    return Math.round(Math.min(d, onbPayableTotal) * 100) / 100;
-  })();
-  const onbDiscSplit = (() => {
-    const live = onbDiscountHeads.filter(h => onbHeadPayable(h) > 0);
-    let left = onbTotalDiscountWanted;
-    return live.map((h, i) => {
-      const share = i === live.length - 1 ? left : Math.min(left, Math.round(onbTotalDiscountWanted * onbHeadPayable(h) / onbPayableTotal * 100) / 100);
-      left = Math.round((left - share) * 100) / 100;
-      const units = h.monthly ? onbMonthCount : 1;
-      return { h, amount: Math.round(Math.min(share / units, h.top) * 100) / 100, units };
-    }).filter(x => x.amount > 0);
-  })();
-  const onbDiscItems = canDiscount ? onbDiscSplit.map(x => ({ fee_component: x.h.comp, amount: x.amount })) : [];
-  const onbDiscAmt = canDiscount ? Math.round(onbDiscSplit.reduce((t, x) => t + x.amount * x.units, 0) * 100) / 100 : 0;
+  const onbHeadDiscount = (h) => {
+    const a = Math.max(0, parseFloat(onbDiscount.heads?.[h.comp]) || 0);
+    return Math.min(a, h.top) * (h.monthly ? (onbMonths || []).length : 1);
+  };
+  const onbDiscItems = canDiscount ? onbDiscountHeads
+    .map(h => ({ fee_component: h.comp, amount: Math.max(0, parseFloat(onbDiscount.heads?.[h.comp]) || 0) })).filter(d => d.amount > 0) : [];
+  const onbDiscAmt = canDiscount ? Math.round(onbDiscountHeads.reduce((t, h) => t + onbHeadDiscount(h), 0) * 100) / 100 : 0;
   // A discount amount is typed but no category chosen: the category becomes visibly required (display only - the check on submit is unchanged)
   const onbCatMissing = onbDiscItems.length > 0 && !onbDiscount.category_id;
   const onbCatRef = useRef(null);
@@ -362,7 +409,7 @@ const StudentsPage = () => {
     setOnbAdmissionDate(todayISO());
     setOnbPayDate('');
     setOnbAdmNo('');
-    setOnbDiscount({ category_id: '', mode: 'amount', total: '', reason: '' });
+    setOnbDiscount({ category_id: '', heads: {}, reason: '' });
     setOnbId(null);
     setOnbData({
       first_name: '', last_name: '', email: '', phone: '',
@@ -548,6 +595,9 @@ const StudentsPage = () => {
         class_name: onbClassData.class_name,
         section: onbClassData.section,
         stream: derivedStream,
+        // the sibling tick (and the chosen sibling) sit on this step, so they travel with it
+        is_sibling: !!onbData.is_sibling,
+        sibling_student_id: onbData.is_sibling ? (onbData.sibling_student_id || undefined) : undefined,
       });
       setOnbFeeData(res.data);
       setOnbStep(3);
@@ -762,6 +812,22 @@ const StudentsPage = () => {
     } catch (err) {
       toast.error(err.response?.data?.detail || 'Failed to deactivate student');
     } finally { setDeactivateLoading(false); }
+  };
+
+  // Permanent delete: only for a student admitted by mistake (no payments, attendance or marks). The server refuses otherwise.
+  const handleDeleteStudent = async () => {
+    if (!deleteTarget) return;
+    if (deleteReason.trim().length < 3) { toast.error('Please give a reason for deleting this student'); return; }
+    setDeleteLoading(true);
+    try {
+      const res = await api.delete(`/students/${deleteTarget.student_id}/permanent`, { params: { reason: deleteReason.trim() } });
+      toast.success(res.data?.message || 'Student deleted');
+      setDeleteTarget(null);
+      setDeleteReason('');
+      fetchStudents(page, searchTerm);
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Failed to delete student');
+    } finally { setDeleteLoading(false); }
   };
 
   const handleReactivateStudent = async (student) => {
@@ -1402,6 +1468,11 @@ const StudentsPage = () => {
                             <Eye className="h-4 w-4 mr-2" /> View Details
                           </DropdownMenuItem>
                           {(isAdmin || isAccountant) && student.is_active && (
+                            <DropdownMenuItem onClick={() => navigate(`/fees?student=${encodeURIComponent(student.student_id)}`)} data-testid={`collect-fees-${student.student_id}`}>
+                              <CreditCard className="h-4 w-4 mr-2" /> Collect Fees
+                            </DropdownMenuItem>
+                          )}
+                          {(isAdmin || isAccountant) && student.is_active && (
                             <DropdownMenuItem onClick={() => handleEditStudent(student)} data-testid={`edit-${student.student_id}`}>
                               <Edit className="h-4 w-4 mr-2" /> Edit
                             </DropdownMenuItem>
@@ -1414,6 +1485,11 @@ const StudentsPage = () => {
                           {isAdmin && student.is_active && (
                             <DropdownMenuItem className="text-red-600 focus:text-red-700 focus:bg-red-50" onClick={() => { setDeactivateTarget(student); setShowDeactivateDialog(true); }} data-testid={`deactivate-${student.student_id}`}>
                               <UserX className="h-4 w-4 mr-2" /> Deactivate
+                            </DropdownMenuItem>
+                          )}
+                          {isAdmin && (
+                            <DropdownMenuItem className="text-red-600 focus:text-red-700 focus:bg-red-50" onClick={() => { setDeleteTarget(student); setDeleteReason(''); }} data-testid={`delete-${student.student_id}`}>
+                              <Trash2 className="h-4 w-4 mr-2" /> Delete Student
                             </DropdownMenuItem>
                           )}
                           {isAdmin && !student.is_active && (
@@ -1482,28 +1558,52 @@ const StudentsPage = () => {
           onClose={() => setTcStudent(null)} onChanged={() => fetchStudents(1)} />
       )}
 
-      <Dialog open={showDeactivateDialog} onOpenChange={setShowDeactivateDialog}>
+      {/* Permanent delete: a student admitted by mistake */}
+      <Dialog open={!!deleteTarget} onOpenChange={(o) => { if (!o && !deleteLoading) { setDeleteTarget(null); setDeleteReason(''); } }}>
         <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-red-600">
+              <Trash2 className="h-5 w-5" />
+              Delete Student
+            </DialogTitle>
+            <DialogDescription>
+              Permanently delete <strong>{deleteTarget?.first_name} {deleteTarget?.last_name}</strong> ({deleteTarget?.admission_number}). This cannot be undone.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-2">
+            <div className="bg-red-50 border border-red-200 rounded-xl p-3 text-sm text-red-800">
+              <ul className="list-disc list-inside space-y-1">
+                <li>Only possible for a student with <strong>no payments, attendance or marks</strong>, such as one admitted by mistake</li>
+                <li>The admission number becomes free and can be used again (type it in the admission form)</li>
+                <li>To keep the records and keep the number reserved, use <strong>Deactivate</strong> instead</li>
+              </ul>
+            </div>
+            <div>
+              <Label className="text-xs font-bold uppercase tracking-wider">Reason <span className="text-red-500">*</span></Label>
+              <Input className="mt-1 h-9 text-sm" placeholder="e.g. Admitted by mistake" value={deleteReason} onChange={(e) => setDeleteReason(e.target.value)} data-testid="delete-student-reason" />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => { setDeleteTarget(null); setDeleteReason(''); }} disabled={deleteLoading}>Cancel</Button>
+            <Button variant="destructive" onClick={handleDeleteStudent} disabled={deleteLoading || deleteReason.trim().length < 3} data-testid="delete-student-confirm">
+              {deleteLoading ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Trash2 className="h-4 w-4 mr-2" />}
+              Delete permanently
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={showDeactivateDialog} onOpenChange={setShowDeactivateDialog}>
+        <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-red-600">
               <AlertCircle className="h-5 w-5" />
               Deactivate Student
             </DialogTitle>
             <DialogDescription>
-              This will deactivate <strong>{deactivateTarget?.first_name} {deactivateTarget?.last_name}</strong>.
-              The student will lose access to the app but all records (fees, attendance, marks) will be preserved.
+              Deactivate <strong>{deactivateTarget?.first_name} {deactivateTarget?.last_name}</strong>? The admission number stays reserved.
             </DialogDescription>
           </DialogHeader>
-          <div className="space-y-3 py-2">
-            <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-sm text-amber-800">
-              <ul className="list-disc list-inside space-y-1">
-                <li>Student will be excluded from active attendance lists</li>
-                <li>Student cannot log in or access the app</li>
-                <li>Past fees, attendance and marks are preserved</li>
-                <li>You can reactivate the student at any time</li>
-              </ul>
-            </div>
-          </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => { setShowDeactivateDialog(false); setDeactivateTarget(null); }}>Cancel</Button>
             <Button variant="destructive" onClick={handleDeactivateStudent} disabled={deactivateLoading}>
@@ -1658,7 +1758,7 @@ const StudentsPage = () => {
                 </div>
                 <div className="space-y-1">
                   <Label>Phone <span className="text-red-500">*</span></Label>
-                  <Input value={onbData.phone} inputMode="numeric" maxLength={10} onChange={(e) => { const v = e.target.value.replace(/\D/g, '').slice(0, 10); setOnbData({...onbData, phone: v}); setOnbErrors(p => ({...p, phone: ''})); }} className={onbErrors.phone ? 'border-red-500 focus-visible:ring-red-400' : ''} data-testid="onb-phone" />
+                  <Input value={onbData.phone} inputMode="numeric" maxLength={10} onChange={(e) => { const v = e.target.value.replace(/\D/g, '').slice(0, 10); setOnbData(d => ({...d, phone: v, mother_phone: (!d.mother_phone || d.mother_phone === d.phone) ? v : d.mother_phone})); setOnbErrors(p => ({...p, phone: '', mother_phone: ''})); }} className={onbErrors.phone ? 'border-red-500 focus-visible:ring-red-400' : ''} data-testid="onb-phone" />
                   {onbErrors.phone && <p className="text-xs text-red-500 flex items-center gap-1"><AlertCircle className="h-3 w-3" />{onbErrors.phone}</p>}
                 </div>
               </div>
@@ -1731,13 +1831,8 @@ const StudentsPage = () => {
                 </label>
                 {onbData.is_sibling && (
                   <div className="space-y-1 mt-3">
-                    <Label>Sibling Student ID (optional)</Label>
-                    <Input
-                      value={onbData.sibling_student_id}
-                      onChange={(e) => setOnbData({ ...onbData, sibling_student_id: e.target.value })}
-                      placeholder="STU… — leave blank to auto-detect by parent email"
-                      data-testid="onb-sibling-id"
-                    />
+                    <Label>Sibling (optional)</Label>
+                    <SiblingPicker value={onbData.sibling_student_id} onChange={(v) => setOnbData(d => ({ ...d, sibling_student_id: v }))} testId="onb-sibling-id" />
                   </div>
                 )}
               </div>
@@ -1795,12 +1890,8 @@ const StudentsPage = () => {
               </div>
               {onbData.is_sibling && (
                 <div className="space-y-2">
-                  <Label className="text-xs font-bold uppercase tracking-wider">Sibling Student ID (optional)</Label>
-                  <Input
-                    placeholder="STU202501XXXX — leave blank to auto-detect by parent email"
-                    value={onbData.sibling_student_id}
-                    onChange={e => setOnbData({...onbData, sibling_student_id: e.target.value})}
-                  />
+                  <Label className="text-xs font-bold uppercase tracking-wider">Sibling (optional)</Label>
+                  <SiblingPicker value={onbData.sibling_student_id} onChange={(v) => setOnbData(d => ({ ...d, sibling_student_id: v }))} testId="onb-sibling-search" />
                 </div>
               )}
               {/* Seat availability */}
@@ -2057,7 +2148,7 @@ const StudentsPage = () => {
               {canDiscount && onbFeeData.fee_breakdown?.length > 0 && (
                 <div className="border border-slate-200 rounded-2xl p-4 space-y-3" data-testid="onb-discount">
                   <p className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                    Discount <span className="font-normal normal-case text-slate-400">(optional — one total off the admission payable, shared over the fees; it stays until someone removes it)</span>
+                    Discount <span className="font-normal normal-case text-slate-400">(optional — a fixed amount off any fee; it stays until someone removes it)</span>
                   </p>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div ref={onbCatRef}>
@@ -2078,39 +2169,29 @@ const StudentsPage = () => {
                         value={onbDiscount.reason} onChange={e => setOnbDiscount(d => ({ ...d, reason: e.target.value }))} />
                     </div>
                   </div>
-                  <div className="flex items-end gap-2">
-                    <div className="flex-1">
-                      <Label className="text-xs font-bold uppercase tracking-wider">Total discount</Label>
-                      <div className="relative mt-1">
-                        <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] text-slate-400 pointer-events-none">{onbDiscount.mode === 'percent' ? '%' : 'Rs.'}</span>
-                        <Input type="text" inputMode="decimal" className="h-9 text-sm pl-8 text-right" placeholder="0" value={onbDiscount.total}
-                          onChange={e => { const x = e.target.value.replace(/[^0-9.]/g, ''); const i = x.indexOf('.'); const v = i < 0 ? x : x.slice(0, i + 1) + x.slice(i + 1).replace(/\./g, ''); setOnbDiscount(d => ({ ...d, total: v })); }}
-                          data-testid="onb-discount-total" />
-                      </div>
-                    </div>
-                    <div className="flex rounded-lg border border-slate-200 overflow-hidden h-9" role="group" aria-label="Discount type">
-                      {[['amount', 'Rs.'], ['percent', '%']].map(([m, t]) => (
-                        <button key={m} type="button" onClick={() => setOnbDiscount(d => ({ ...d, mode: m, total: '' }))}
-                          className={`px-3 text-sm font-semibold ${onbDiscount.mode === m ? 'bg-slate-900 text-white' : 'bg-white text-slate-600'}`}
-                          data-testid={`onb-discount-mode-${m}`}>{t}</button>
-                      ))}
-                    </div>
-                  </div>
-                  {onbDiscount.mode === 'percent' && (parseFloat(onbDiscount.total) || 0) > 100 && <p className="text-[11px] text-red-600">A discount cannot be more than 100%; 100% will be used.</p>}
-                  {onbDiscount.mode !== 'percent' && (parseFloat(onbDiscount.total) || 0) > onbPayableTotal && <p className="text-[11px] text-red-600">More than the admission payable (Rs.{onbPayableTotal.toLocaleString()}); only that much will be taken off.</p>}
-                  {onbDiscSplit.length > 0 && (
-                    <div className="border border-slate-200 rounded-lg divide-y divide-slate-100" data-testid="onb-discount-split">
-                      <p className="px-3 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-500 bg-slate-50">Shared over the fees</p>
-                      {onbDiscSplit.map(x => (
-                        <div key={x.h.comp} className="px-3 py-1.5 flex items-center gap-3 text-sm">
-                          <span className="flex-1 min-w-0 truncate">{x.h.label}</span>
-                          <span className="text-[11px] text-slate-500">{x.h.monthly ? `Rs.${x.amount.toLocaleString()} x ${x.units} months` : ''}</span>
-                          <span className="font-medium">-Rs.{(x.amount * x.units).toLocaleString()}</span>
+                  <div className="border border-slate-200 rounded-lg divide-y divide-slate-100" data-testid="onb-discount-heads">
+                    {onbDiscountHeads.map(h => {
+                      const raw = onbDiscount.heads?.[h.comp] ?? '';
+                      const amt = parseFloat(raw) || 0;
+                      return (
+                        <div key={h.comp} className="px-3 py-1.5">
+                          <div className="flex items-center gap-3">
+                            <div className="flex-1 min-w-0">
+                              <div className="text-sm font-medium truncate">{h.label}</div>
+                              <div className="text-[11px] text-slate-500">Rs.{h.top.toLocaleString()}{h.monthly ? ' a month · off every month, until removed' : ''}</div>
+                            </div>
+                            <div className="relative w-28">
+                              <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] text-slate-400 pointer-events-none">Rs.</span>
+                              <Input type="text" inputMode="decimal" className="h-8 text-sm pl-8 text-right" placeholder="0" value={raw}
+                                onChange={e => { const x = e.target.value.replace(/[^0-9.]/g, ''); const i = x.indexOf('.'); const v = i < 0 ? x : x.slice(0, i + 1) + x.slice(i + 1).replace(/\./g, ''); setOnbDiscount(d => ({ ...d, heads: { ...(d.heads || {}), [h.comp]: v } })); }}
+                                data-testid={`onb-discount-${h.comp}`} />
+                            </div>
+                          </div>
+                          {amt > h.top && <p className="text-[11px] text-red-600">More than the fee (Rs.{h.top.toLocaleString()}); only Rs.{h.top.toLocaleString()} will be taken off.</p>}
                         </div>
-                      ))}
-                      <div className="px-3 py-1.5 flex justify-between text-sm font-bold"><span>Total discount</span><span>-Rs.{onbDiscAmt.toLocaleString()}</span></div>
-                    </div>
-                  )}
+                      );
+                    })}
+                  </div>
                 </div>
               )}
 

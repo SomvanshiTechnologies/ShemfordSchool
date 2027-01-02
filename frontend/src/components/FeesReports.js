@@ -1,7 +1,7 @@
 ﻿import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import api from '../lib/api';
 import { useSession } from '../contexts/SessionContext';
-import SessionDatePicker from './SessionDatePicker';
+import ReportDatePicker from './ReportDatePicker';
 import { resolveDuration } from '../lib/sessionDates';
 import { getCached, setCached, invalidatePrefix } from '../lib/pageCache';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
@@ -247,6 +247,54 @@ const PAYMENT_METHODS = [
 
 // The filter lists the payment methods the application really has: the admin-managed list (Settings → Payment Methods) plus any
 // method that appears on a recorded payment. The static list above is only the fallback if the request fails.
+// The people who have collected fees (for the Collect By filter).
+const useCollectors = () => {
+  const [list, setList] = useState([]);
+  useEffect(() => {
+    let live = true;
+    api.get('/fees/reports/collectors').then((r) => { if (live) setList(Array.isArray(r.data) ? r.data : []); }).catch(() => {});
+    return () => { live = false; };
+  }, []);
+  return list;
+};
+
+const roleLabel = (r) => (r ? r.charAt(0).toUpperCase() + r.slice(1) : '');
+// What is sent as collected_by: the chosen person, else everyone of the chosen role (their ids, comma separated), else nothing.
+const collectedByParam = (f, collectors) => {
+  if (f.collected_by) return f.collected_by;
+  if (f.collector_role) return collectors.filter((c) => c.role === f.collector_role).map((c) => c.user_id).join(',') || 'none';
+  return '';
+};
+// User Role, then Collect By (only the people of that role).
+const CollectByFields = ({ collectors, filters, setFilters }) => {
+  const roles = [...new Set(collectors.map((c) => c.role).filter(Boolean))].sort();
+  const people = collectors.filter((c) => !filters.collector_role || c.role === filters.collector_role);
+  return (
+    <>
+      <div>
+        <Label className="text-[10px] font-bold uppercase tracking-wider">User Role</Label>
+        <Select value={filters.collector_role || 'all'} onValueChange={(v) => setFilters((f) => ({ ...f, collector_role: v === 'all' ? '' : v, collected_by: '' }))}>
+          <SelectTrigger className="h-9 text-sm mt-1" data-testid="collector-role-filter"><SelectValue placeholder="Select" /></SelectTrigger>
+          <SelectContent position="popper" side="bottom" sideOffset={4} avoidCollisions={false}>
+            <SelectItem value="all">All Roles</SelectItem>
+            {roles.map((r) => <SelectItem key={r} value={r}>{roleLabel(r)}</SelectItem>)}
+          </SelectContent>
+        </Select>
+      </div>
+      <div>
+        <Label className="text-[10px] font-bold uppercase tracking-wider">Collect By</Label>
+        <Select value={filters.collected_by || 'all'} onValueChange={(v) => setFilters((f) => ({ ...f, collected_by: v === 'all' ? '' : v }))}>
+          <SelectTrigger className="h-9 text-sm mt-1" data-testid="collect-by-filter"><SelectValue placeholder="Select" /></SelectTrigger>
+          <SelectContent position="popper" side="bottom" sideOffset={4} avoidCollisions={false}>
+            <SelectItem value="all">{filters.collector_role ? `All ${roleLabel(filters.collector_role)}s` : 'Everyone'}</SelectItem>
+            {people.map((c) => <SelectItem key={c.user_id} value={c.user_id}>{c.name}</SelectItem>)}
+          </SelectContent>
+        </Select>
+      </div>
+    </>
+  );
+};
+
 const usePaymentMethodOptions = () => {
   const [opts, setOpts] = useState(PAYMENT_METHODS);
   useEffect(() => {
@@ -268,7 +316,7 @@ const sectionOptionsFor = (className, sections) =>
 
 const COLLECTION_DEFAULTS = {
   duration: 'all_time', start_date: '', end_date: '',
-  class_name: '', section: '', fee_type: '', payment_method: '',
+  class_name: '', section: '', fee_type: '', payment_method: '', collected_by: '', collector_role: '',
 };
 
 // Convert "2026-04" → "April 2026"; "2025-26" → "2025-26"
@@ -283,6 +331,7 @@ const fmtPeriod = (s, rollup) => {
 
 const CollectionReport = ({ classes, sections }) => {
   const paymentMethods = usePaymentMethodOptions();
+  const collectors = useCollectors();
   const { viewSession, sessionBounds, sessionToday } = useSession();
   const [filters, setFilters] = useState(COLLECTION_DEFAULTS);
   const [rows, setRows] = useState([]);
@@ -295,12 +344,13 @@ const CollectionReport = ({ classes, sections }) => {
     // send it as a custom range so the backend never anchors to the live clock.
     const range = resolveDuration(f.duration, sessionToday, sessionBounds, { start: f.start_date, end: f.end_date });
     const params = {
-      ...(viewSession && { academic_year: viewSession }),
+      ...(viewSession && { academic_year: f.duration === 'custom' ? 'all' : viewSession }),
       ...(range ? { duration: 'custom', start_date: range.start, end_date: range.end } : { duration: 'all_time' }),
       ...(f.class_name && { class_name: f.class_name }),
       ...(f.section && { section: f.section }),
       ...feeCategoryParams(f.fee_type),
       ...(f.payment_method && { payment_method: f.payment_method }),
+      ...(collectedByParam(f, collectors) && { collected_by: collectedByParam(f, collectors) }),
     };
     const cacheKey = 'fees-collection:' + JSON.stringify(params);
 
@@ -346,14 +396,15 @@ const CollectionReport = ({ classes, sections }) => {
   const exportParams = useMemo(() => {
     const range = resolveDuration(filters.duration, sessionToday, sessionBounds, { start: filters.start_date, end: filters.end_date });
     return {
-      ...(viewSession && { academic_year: viewSession }),
+      ...(viewSession && { academic_year: filters.duration === 'custom' ? 'all' : viewSession }),
       ...(range ? { duration: 'custom', start_date: range.start, end_date: range.end } : { duration: 'all_time' }),
       ...(filters.class_name && { class_name: filters.class_name }),
       ...(filters.section && { section: filters.section }),
       ...feeCategoryParams(filters.fee_type),
       ...(filters.payment_method && { payment_method: filters.payment_method }),
+      ...(collectedByParam(filters, collectors) && { collected_by: collectedByParam(filters, collectors) }),
     };
-  }, [filters, viewSession, sessionBounds, sessionToday]);
+  }, [filters, collectors, viewSession, sessionBounds, sessionToday]);
 
   const columns = useMemo(() => [
     { key: 'admission',       label: 'Admission No',     value: (r) => r.admission_number },
@@ -363,6 +414,7 @@ const CollectionReport = ({ classes, sections }) => {
     { key: 'fee_types',       label: 'Fees Type',        value: (r) => fmtFeeTypeList(r.fee_types) },
     { key: 'due_date',        label: 'Due Date',         value: (r) => fmtDate(r.due_date), render: (r) => fmtDate(r.due_date) },
     { key: 'last',            label: 'Last Payment',     value: (r) => fmtDate(r.last_payment_date), render: (r) => fmtDate(r.last_payment_date) },
+    { key: 'collected_by',    label: 'Collected By',     value: (r) => r.collected_by || '—' },
     { key: 'total_collected', label: 'Total Paid (Rs.)',   value: (r) => r.total_collected, render: (r) => inr(r.total_collected) },
   ], []);
 
@@ -427,17 +479,18 @@ const CollectionReport = ({ classes, sections }) => {
                 </SelectContent>
               </Select>
             </div>
+            <CollectByFields collectors={collectors} filters={filters} setFilters={setFilters} />
           </div>
 
           {filters.duration === 'custom' && (
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <Label className="text-[10px] font-bold uppercase tracking-wider">Start Date</Label>
-                <div className="mt-1"><SessionDatePicker value={filters.start_date} onChange={(v) => setFilters((f) => ({ ...f, start_date: v }))} /></div>
+                <div className="mt-1"><ReportDatePicker value={filters.start_date} onChange={(v) => setFilters((f) => ({ ...f, start_date: v }))} /></div>
               </div>
               <div>
                 <Label className="text-[10px] font-bold uppercase tracking-wider">End Date</Label>
-                <div className="mt-1"><SessionDatePicker value={filters.end_date} onChange={(v) => setFilters((f) => ({ ...f, end_date: v }))} /></div>
+                <div className="mt-1"><ReportDatePicker value={filters.end_date} onChange={(v) => setFilters((f) => ({ ...f, end_date: v }))} /></div>
               </div>
             </div>
           )}
@@ -507,226 +560,6 @@ const CollectionReport = ({ classes, sections }) => {
 };
 
 // ─── Due Fees Report ─────────────────────────────────────────────────────────
-
-const DUE_DEFAULTS = { duration: 'all_time', start_date: '', end_date: '', class_name: '', section: '', fee_type: '', as_of_date: '', student_status: 'active' };
-
-const DueReport = ({ classes, sections }) => {
-  const { viewSession, sessionBounds, sessionToday } = useSession();
-  const [filters, setFilters] = useState(DUE_DEFAULTS);
-  const [rows, setRows] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const [searchTerm, setSearchTerm] = useState('');
-  const [searched, setSearched] = useState(false);
-
-  const runFetch = async (f) => {
-    const params = {};
-    if (viewSession) params.academic_year = viewSession;
-    const range = resolveDuration(f.duration, sessionToday, sessionBounds, { start: f.start_date, end: f.end_date });
-    if (range) { params.duration = 'custom'; params.start_date = range.start; params.end_date = range.end; }
-    if (f.class_name) params.class_name = f.class_name;
-    if (f.section) params.section = f.section;
-    Object.assign(params, feeCategoryParams(f.fee_type));
-    if (f.as_of_date) params.as_of_date = f.as_of_date;
-    if (f.student_status && f.student_status !== 'active') params.student_status = f.student_status;
-    const cacheKey = 'fees-due:' + JSON.stringify(params);
-
-    // SWR-style: show cached data instantly, refresh in background
-    const cached = getCached(cacheKey);
-    if (cached) {
-      setRows(cached);
-      setSearched(true);
-      setLoading(false);
-    } else {
-      setLoading(true);
-    }
-
-    try {
-      const res = await api.get('/fees/reports/due', { params });
-      const data = Array.isArray(res.data) ? res.data : [];
-      setRows(data);
-      setSearched(true);
-      setCached(cacheKey, data);
-    } catch (err) {
-      if (!cached) toast.error(err.response?.data?.detail || 'Failed to load report');
-    } finally {
-      setLoading(false);
-    }
-  };
-  const fetchData = useCallback(() => runFetch(filters), [filters]);
-  const clearAndFetch = () => { setFilters(DUE_DEFAULTS); runFetch(DUE_DEFAULTS); };
-
-  // Apply filters instantly: refetch whenever any filter (or the session)
-  // changes. Short debounce coalesces rapid changes; an incomplete custom
-  // date range is skipped until both ends are set.
-  useEffect(() => {
-    if (filters.duration === 'custom' && (!filters.start_date || !filters.end_date)) return;
-    const t = setTimeout(() => runFetch(filters), 150);
-    return () => clearTimeout(t);
-    /* eslint-disable-next-line */
-  }, [filters, viewSession]);
-
-  const exportParams = useMemo(() => {
-    const p = {};
-    if (viewSession) p.academic_year = viewSession;
-    const range = resolveDuration(filters.duration, sessionToday, sessionBounds, { start: filters.start_date, end: filters.end_date });
-    if (range) { p.duration = 'custom'; p.start_date = range.start; p.end_date = range.end; }
-    if (filters.class_name) p.class_name = filters.class_name;
-    if (filters.section) p.section = filters.section;
-    Object.assign(p, feeCategoryParams(filters.fee_type));
-    if (filters.as_of_date) p.as_of_date = filters.as_of_date;
-    if (filters.student_status && filters.student_status !== 'active') p.student_status = filters.student_status;
-    return p;
-  }, [filters, viewSession, sessionBounds, sessionToday]);
-
-  const columns = useMemo(() => [
-    { key: 'admission', label: 'Admission No',    value: (r) => r.admission_number },
-    { key: 'name',      label: 'Student Name',    value: (r) => r.student_name },
-    { key: 'mobile',    label: 'Mobile Number',   value: (r) => r.mobile },
-    { key: 'class',     label: 'Class (Section)', value: (r) => r.class_section },
-    { key: 'fee_types', label: 'Fees Type',       value: (r) => fmtFeeTypeList(r.fee_types) },
-    { key: 'oldest',    label: 'Oldest Due',      value: (r) => fmtDate(r.oldest_due), render: (r) => fmtDate(r.oldest_due) },
-    { key: 'status',    label: 'Student Status',  value: (r) => r.student_status || '—' },
-    { key: 'amount',    label: 'Amount (Rs.)',      value: (r) => r.amount,  render: (r) => inr(r.amount) },
-    { key: 'paid',      label: 'Paid (Rs.)',        value: (r) => r.paid,    render: (r) => inr(r.paid) },
-    { key: 'balance',   label: 'Balance (Rs.)',     value: (r) => r.balance, render: (r) => inr(r.balance) },
-  ], []);
-
-  const filtered = useMemo(() => {
-    if (!searchTerm) return rows;
-    const s = searchTerm.toLowerCase();
-    return rows.filter((r) =>
-      Object.values(r).some((v) => v != null && String(v).toLowerCase().includes(s))
-    );
-  }, [rows, searchTerm]);
-
-  const totalBalance = useMemo(() => filtered.reduce((sum, r) => sum + (r.balance || 0), 0), [filtered]);
-
-  return (
-    <div className="space-y-4">
-      <Card>
-        <CardContent className="p-4 space-y-3">
-          <div className="text-sm font-semibold pb-2 border-b border-slate-100">Select Criteria</div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-x-4 gap-y-3">
-            <div>
-              <Label className="text-[10px] font-bold uppercase tracking-wider">Duration</Label>
-              <Select value={filters.duration} onValueChange={(v) => setFilters((f) => ({ ...f, duration: v }))}>
-                <SelectTrigger className="h-9 text-sm mt-1"><SelectValue /></SelectTrigger>
-                <SelectContent position="popper" side="bottom" sideOffset={4} avoidCollisions={false}>{DURATIONS.map((d) => <SelectItem key={d.value} value={d.value}>{d.label}</SelectItem>)}</SelectContent>
-              </Select>
-            </div>
-            <div>
-              <Label className="text-[10px] font-bold uppercase tracking-wider">Class</Label>
-              <Select value={filters.class_name || 'all'} onValueChange={(v) => setFilters((f) => ({ ...f, class_name: v === 'all' ? '' : v, section: '' }))}>
-                <SelectTrigger className="h-9 text-sm mt-1"><SelectValue placeholder="Select" /></SelectTrigger>
-                <SelectContent position="popper" side="bottom" sideOffset={4} avoidCollisions={false}><SelectItem value="all">All Classes</SelectItem>{classes.map((c) => <SelectItem key={c.name || c} value={c.name || c}>Class {c.name || c}</SelectItem>)}</SelectContent>
-              </Select>
-            </div>
-            <div>
-              <Label className="text-[10px] font-bold uppercase tracking-wider">Section</Label>
-              <Select value={filters.section || 'all'} onValueChange={(v) => setFilters((f) => ({ ...f, section: v === 'all' ? '' : v }))}>
-                <SelectTrigger className="h-9 text-sm mt-1"><SelectValue placeholder="Select" /></SelectTrigger>
-                <SelectContent position="popper" side="bottom" sideOffset={4} avoidCollisions={false}><SelectItem value="all">All Sections</SelectItem>{sectionOptionsFor(filters.class_name, sections).map((s) => <SelectItem key={s} value={s}>{s}</SelectItem>)}</SelectContent>
-              </Select>
-            </div>
-            <div>
-              <Label className="text-[10px] font-bold uppercase tracking-wider">Fees Type</Label>
-              <Select value={filters.fee_type || 'all'} onValueChange={(v) => setFilters((f) => ({ ...f, fee_type: v === 'all' ? '' : v }))}>
-                <SelectTrigger className="h-9 text-sm mt-1"><SelectValue placeholder="Select" /></SelectTrigger>
-                <SelectContent position="popper" side="bottom" sideOffset={4} avoidCollisions={false}>
-                  <SelectItem value="all">All Types</SelectItem>
-                  {FEE_TYPES.map((t) => <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>)}
-                </SelectContent>
-              </Select>
-            </div>
-            <div>
-              <Label className="text-[10px] font-bold uppercase tracking-wider">As of Date</Label>
-              <div className="mt-1"><SessionDatePicker value={filters.as_of_date} onChange={(v) => setFilters((f) => ({ ...f, as_of_date: v }))} /></div>
-            </div>
-            <div>
-              <Label className="text-[10px] font-bold uppercase tracking-wider">Student Status</Label>
-              <Select value={filters.student_status || 'active'} onValueChange={(v) => setFilters((f) => ({ ...f, student_status: v }))}>
-                <SelectTrigger className="h-9 text-sm mt-1" data-testid="due-student-status"><SelectValue /></SelectTrigger>
-                <SelectContent position="popper" side="bottom" sideOffset={4} avoidCollisions={false}>
-                  <SelectItem value="active">Active</SelectItem>
-                  <SelectItem value="inactive">Inactive</SelectItem>
-                  <SelectItem value="all">All</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
-
-          {filters.duration === 'custom' && (
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <Label className="text-[10px] font-bold uppercase tracking-wider">Start Date</Label>
-                <div className="mt-1"><SessionDatePicker value={filters.start_date} onChange={(v) => setFilters((f) => ({ ...f, start_date: v }))} /></div>
-              </div>
-              <div>
-                <Label className="text-[10px] font-bold uppercase tracking-wider">End Date</Label>
-                <div className="mt-1"><SessionDatePicker value={filters.end_date} onChange={(v) => setFilters((f) => ({ ...f, end_date: v }))} /></div>
-              </div>
-            </div>
-          )}
-
-          <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
-            <Button type="button" variant="outline" onClick={clearAndFetch} disabled={loading} className="h-9">
-              Clear Filters
-            </Button>
-            <Button type="button" onClick={fetchData} disabled={loading} className="h-9">
-              {loading ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Search className="h-4 w-4 mr-2" />}
-              Search
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* Search bar — own row, between filter card and report */}
-      <div className="relative max-w-md">
-        <Search className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
-        <Input className="pl-9 h-9 text-sm" placeholder="Search in results…" value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} />
-      </div>
-
-      <Card>
-        <CardContent className="p-4">
-          <div className="flex items-center gap-3 mb-3">
-            <h3 className="text-sm font-semibold">Due Fees Report</h3>
-            {searched && filtered.length > 0 && (
-              <span className="text-xs text-muted-foreground">Total balance: <strong className="text-red-600">{inr(totalBalance)}</strong></span>
-            )}
-            <ExportBar apiPath="/fees/reports/due" params={exportParams} filename="due-fees-report" rows={filtered} columns={columns} title="Due Fees Report" />
-          </div>
-
-          <div className="overflow-x-auto">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  {columns.map((c) => <TableHead key={c.label} className="text-[10px] uppercase tracking-wider">{c.label}</TableHead>)}
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {loading ? (
-                  <TableRow><TableCell colSpan={columns.length} className="text-center py-8"><Loader2 className="h-5 w-5 animate-spin inline" /></TableCell></TableRow>
-                ) : !searched ? (
-                  <TableRow><TableCell colSpan={columns.length} className="text-center text-muted-foreground py-8">Select filters and click <span className="font-semibold">Search</span> to load the report.</TableCell></TableRow>
-                ) : filtered.length === 0 ? (
-                  <TableRow><TableCell colSpan={columns.length} className="text-center text-pink-500 py-8">No data available in table</TableCell></TableRow>
-                ) : filtered.map((r, i) => (
-                  <TableRow key={`${r.admission_number}-${r.fee_type}-${i}`}>
-                    {columns.map((c) => <TableCell key={c.label} className="text-sm">{c.render ? c.render(r) : c.value(r)}</TableCell>)}
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-        </CardContent>
-      </Card>
-    </div>
-  );
-};
-
-// ─── Extra fee reports ───────────────────────────────────────────────────────
-// Same filter card, table and export bar as the Collection report, driven by a small config per report.
-
 
 const COLLECTION_COLUMNS = [
   { label: 'Date',            value: (r) => fmtDate(r.payment_date) },
@@ -817,13 +650,39 @@ const GROUP_COLUMNS = [
   { label: 'Amount (Rs.)', value: (r) => r.amount, render: (r) => inr(r.amount) },
   { label: 'Share',        value: (r) => r.share },
 ];
-const BALANCE_MONTH_COLUMNS = [
-  { label: 'Month',        value: (r) => r.month },
-  { label: 'Income (Rs.)', value: (r) => r.income, render: (r) => inr(r.income) },
-  { label: 'Expense (Rs.)', value: (r) => r.expense, render: (r) => inr(r.expense) },
-  { label: 'Net (Rs.)',    value: (r) => r.net, render: (r) => inr(r.net) },
-  { label: 'Running Balance (Rs.)', value: (r) => r.cumulative, render: (r) => inr(r.cumulative) },
+const DUE_FEE_COLUMNS = [
+  { label: 'Admission No.', value: (r) => r.admission_number },
+  { label: 'Student Name',  value: (r) => r.student_name },
+  { label: 'Class',         value: (r) => r.class_section },
+  { label: 'Fee Type',      value: (r) => r.fee_type },
+  { label: 'Total Fee',     value: (r) => r.total_fee, render: (r) => inr(r.total_fee) },
+  { label: 'Paid Amount',   value: (r) => r.paid,      render: (r) => inr(r.paid) },
+  { label: 'Discount',      value: (r) => r.discount,  render: (r) => inr(r.discount) },
+  { label: 'Fine',          value: (r) => r.fine,      render: (r) => inr(r.fine) },
+  { label: 'Balance Due',   value: (r) => r.balance,   render: (r) => inr(r.balance) },
 ];
+const PAYMENT_COLUMNS = [
+  { label: 'Payment ID',    value: (r) => (r.payment_id === 'UNPAID' ? 'Unpaid' : r.payment_id),
+    render: (r) => (r.payment_id === 'UNPAID' ? <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-red-100 text-red-700">Unpaid</span> : <span className="font-mono text-xs">{r.payment_id}</span>) },
+  { label: 'Date',          value: (r) => (r.is_subtotal ? '' : fmtDate(r.date)), render: (r) => (r.is_subtotal ? '' : fmtDate(r.date)) },
+  { label: 'Admission No.', value: (r) => r.admission_number },
+  { label: 'Student Name',  value: (r) => r.student_name },
+  { label: 'Class',         value: (r) => r.class_section },
+  { label: 'Fee Type',      value: (r) => r.fee_type },
+  { label: 'Collect By',    value: (r) => r.collect_by },
+  { label: 'Payment Mode',  value: (r) => r.payment_mode },
+  { label: 'Paid Amount',   value: (r) => r.paid_amount, render: (r) => inr(r.paid_amount) },
+  { label: 'Discount',      value: (r) => r.discount,    render: (r) => inr(r.discount) },
+  { label: 'Fine',          value: (r) => r.fine,        render: (r) => inr(r.fine) },
+  { label: 'Total',         value: (r) => r.total,       render: (r) => inr(r.total) },
+];
+const GROUP_BY_DUE = { key: 'group_by', label: 'Group By', def: '', choices: [
+  { value: '', label: 'No grouping' }, { value: 'class', label: 'Class' }, { value: 'fee_type', label: 'Fee Type' }, { value: 'student', label: 'Student' }] };
+const GROUP_BY_PAYMENT = { key: 'group_by', label: 'Group By', def: '', choices: [
+  { value: '', label: 'No grouping' }, { value: 'date', label: 'Date' }, { value: 'class', label: 'Class' }, { value: 'fee_type', label: 'Fee Type' },
+  { value: 'collected_by', label: 'Collected By' }, { value: 'payment_mode', label: 'Payment Mode' }, { value: 'student', label: 'Student' }] };
+const PAYMENT_STATUS = { key: 'payment_status', label: 'Payment Status', def: 'all', choices: [
+  { value: 'all', label: 'All' }, { value: 'paid', label: 'Paid' }, { value: 'unpaid', label: 'Unpaid' }] };
 const STATUS_OPTION = { key: 'status', label: 'Entries', def: 'active', choices: [{ value: 'active', label: 'Active' }, { value: 'cancelled', label: 'Cancelled' }, { value: 'all', label: 'All' }] };
 
 const sumOf = (rows, k) => rows.reduce((s, r) => s + (r[k] || 0), 0);
@@ -831,13 +690,13 @@ const sumOf = (rows, k) => rows.reduce((s, r) => s + (r[k] || 0), 0);
 const EXTRA_REPORTS = {
   onlineAdmission: {
     title: 'Online Admission Fees Collection Report', apiPath: '/fees/reports/online-admission-collection', filename: 'online-admission-collection-report',
-    columns: COLLECTION_COLUMNS,
+    columns: COLLECTION_COLUMNS, collectedBy: true,
     dateNote: 'Online / card-machine payments, counting only the admission-time fees (Registration, Admission, Caution Deposit).',
     summary: (rows) => <>{rows.length} {rows.length === 1 ? 'payment' : 'payments'} · <strong className="text-green-700">{inr(sumOf(rows, 'amount'))}</strong> admission fees collected online</>,
   },
   daily: {
     title: 'Daily Collection Report', apiPath: '/fees/reports/daily-collection', filename: 'daily-collection-report',
-    columns: DAILY_COLUMNS, paymentMethod: true, defaultDuration: 'today',
+    columns: DAILY_COLUMNS, paymentMethod: true, collectedBy: true, defaultDuration: 'today',
     summary: (rows) => {
       const modes = {};
       rows.forEach((r) => { const m = (r.payment_mode || '').split(' (')[0]; modes[m] = (modes[m] || 0) + r.amount; });
@@ -875,22 +734,25 @@ const EXTRA_REPORTS = {
     noClassSection: true, groupKind: 'income', options: [STATUS_OPTION],
     summary: (rows) => <>{rows.length} {rows.length === 1 ? 'group' : 'groups'} · <strong className="text-green-700">{inr(sumOf(rows, 'amount'))}</strong> income</>,
   },
-  incomeExpense: {
-    title: 'Income Expense Balance Report', apiPath: '/fees/reports/income-expense', filename: 'income-expense-balance', columns: BALANCE_MONTH_COLUMNS,
-    noClassSection: true,
-    dateNote: 'Income (fee collections and income entries) minus expense (expense entries and paid salaries), month by month.',
-    summary: (rows) => <>income {inr(sumOf(rows, 'income'))} · expense {inr(sumOf(rows, 'expense'))} · net <strong className={sumOf(rows, 'net') < 0 ? 'text-red-600' : 'text-green-700'}>{inr(sumOf(rows, 'net'))}</strong></>,
+  dueFees: {
+    title: 'Due Fees Report', apiPath: '/fees/reports/due-fees', filename: 'due-fees-report', columns: DUE_FEE_COLUMNS,
+    feeType: true, collectedBy: true, paginate: true, optionsLast: true, options: [GROUP_BY_DUE],
+    dateNote: 'One line per fee that still has a balance. The duration filters by the fee\u2019s due date. Balance Due = Total Fee \u2212 Discount + Fine \u2212 Paid, so a part-paid fee shows only what is left.',
+    summary: (rows) => { const r = rows.filter((x) => !x.is_subtotal); return <>{r.length} {r.length === 1 ? 'fee' : 'fees'} due · fees {inr(sumOf(r, 'total_fee'))} · paid {inr(sumOf(r, 'paid'))} · <strong className="text-red-600">{inr(sumOf(r, 'balance'))}</strong> balance due</>; },
   },
-  expense: {
-    title: 'Expense Report', apiPath: '/fees/reports/expense', filename: 'expense-report', columns: entryColumns('Paid To'),
-    noClassSection: true, entryKind: 'expense', groupKind: 'expense', options: [STATUS_OPTION],
-    dateNote: 'Salaries are included automatically once payroll is marked paid. Everything else is entered with Add Expense.',
-    summary: (rows) => <>{rows.length} {rows.length === 1 ? 'line' : 'lines'} · <strong className="text-red-600">{inr(sumOf(rows, 'amount'))}</strong> expense</>,
+  payment: {
+    title: 'Payment Report', apiPath: '/fees/reports/payment', filename: 'payment-report', columns: PAYMENT_COLUMNS,
+    feeType: true, collectedBy: true, paginate: true, optionsLast: true, options: [GROUP_BY_PAYMENT, PAYMENT_STATUS],
+    dateNote: 'Paid lines are filtered by payment date; Unpaid lines (fees still owing) by due date. Discount and Fine are each line\u2019s share of the fee\u2019s, and Total = Paid + Discount \u2212 Fine, the fee the line settles. A reversed payment is no longer counted.',
+    summary: (rows) => {
+      const r = rows.filter((x) => !x.is_subtotal); const paid = r.filter((x) => x.payment_id !== 'UNPAID'); const unpaid = r.length - paid.length;
+      return <>{paid.length} paid {paid.length === 1 ? 'line' : 'lines'} · <strong className="text-green-700">{inr(sumOf(r, 'paid_amount'))}</strong> received{unpaid > 0 ? <> · {unpaid} unpaid {unpaid === 1 ? 'line' : 'lines'} · <strong className="text-red-600">{inr(r.filter((x) => x.payment_id === 'UNPAID').reduce((t, x) => t + (x.balance || 0), 0))}</strong> outstanding</> : null}</>;
+    },
   },
-  expenseGroup: {
-    title: 'Expense Group Report', apiPath: '/fees/reports/expense-group', filename: 'expense-group-report', columns: GROUP_COLUMNS,
-    noClassSection: true, groupKind: 'expense', options: [STATUS_OPTION],
-    summary: (rows) => <>{rows.length} {rows.length === 1 ? 'group' : 'groups'} · <strong className="text-red-600">{inr(sumOf(rows, 'amount'))}</strong> expense</>,
+  online: {
+    title: 'Online Fees Collection Report', apiPath: '/fees/reports/online-collection', filename: 'online-collection-report', columns: COLLECTION_COLUMNS, collectedBy: true,
+    dateNote: 'Payments made online or by card machine (the online part of a split payment).',
+    summary: (rows) => <>{rows.length} {rows.length === 1 ? 'payment' : 'payments'} · <strong className="text-green-700">{inr(sumOf(rows, 'amount'))}</strong> collected online</>,
   },
   statement: {
     title: 'Fees Statement', apiPath: '/fees/reports/fees-statement', filename: 'fees-statement', columns: STATEMENT_COLUMNS,
@@ -915,7 +777,7 @@ const EXTRA_REPORTS = {
   },
 };
 
-const EXTRA_DEFAULTS = { duration: 'all_time', start_date: '', end_date: '', class_name: '', section: '', fee_type: '', payment_method: '', category: '', student_id: '' };
+const EXTRA_DEFAULTS = { duration: 'all_time', start_date: '', end_date: '', class_name: '', section: '', fee_type: '', payment_method: '', category: '', student_id: '', collected_by: '', collector_role: '' };
 const initialFilters = (cfg) => ({
   ...EXTRA_DEFAULTS,
   ...(cfg.defaultDuration ? { duration: cfg.defaultDuration } : {}),
@@ -925,6 +787,7 @@ const initialFilters = (cfg) => ({
 const ExtraReport = ({ kind, classes, sections }) => {
   const cfg = EXTRA_REPORTS[kind];
   const paymentMethods = usePaymentMethodOptions();
+  const collectors = useCollectors();
   const { viewSession, sessionBounds, sessionToday } = useSession();
   const [filters, setFilters] = useState(() => initialFilters(cfg));
   const [studentList, setStudentList] = useState([]);
@@ -947,7 +810,7 @@ const ExtraReport = ({ kind, classes, sections }) => {
   const buildParams = useCallback((f) => {
     const range = resolveDuration(f.duration, sessionToday, sessionBounds, { start: f.start_date, end: f.end_date });
     return {
-      ...(viewSession && { academic_year: viewSession }),
+      ...(viewSession && { academic_year: f.duration === 'custom' ? 'all' : viewSession }),
       ...(cfg.noDuration ? {} : range ? { duration: 'custom', start_date: range.start, end_date: range.end } : { duration: 'all_time' }),
       ...(f.class_name && { class_name: f.class_name }),
       ...(f.section && { section: f.section }),
@@ -955,11 +818,14 @@ const ExtraReport = ({ kind, classes, sections }) => {
       ...Object.fromEntries((cfg.options || []).filter((o) => f[o.key] !== '' && f[o.key] != null).map((o) => [o.key, f[o.key]])),
       ...(cfg.feeType ? feeCategoryParams(f.fee_type) : {}),
       ...(cfg.paymentMethod && f.payment_method && { payment_method: f.payment_method }),
+      ...(cfg.collectedBy && collectedByParam(f, collectors) && { collected_by: collectedByParam(f, collectors) }),
       ...((cfg.categoryFilter || cfg.groupKind) && f.category && { category: f.category }),
     };
-  }, [viewSession, sessionBounds, sessionToday, cfg]);
+  }, [viewSession, sessionBounds, sessionToday, cfg, collectors]);
 
   const [categoryOptions, setCategoryOptions] = useState([]);
+  const PAGE_SIZE = 50;
+  const [page, setPage] = useState(1);
   useEffect(() => {
     if (!cfg.categoryFilter) return;
     api.get('/fees/discount-categories', { params: { include_inactive: true } })
@@ -1061,6 +927,24 @@ const ExtraReport = ({ kind, classes, sections }) => {
 
   const colCount = cfg.columns.length + (cfg.entryKind && isAdmin ? 1 : 0);
 
+  // pagination (for the long reports): back to the first page whenever the result or the search changes
+  useEffect(() => { setPage(1); }, [rows, searchTerm]);
+  const pageCount = cfg.paginate ? Math.max(1, Math.ceil(filtered.length / PAGE_SIZE)) : 1;
+  const shown = cfg.paginate ? filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE) : filtered;
+
+  const optionsBlock = (cfg.options || []).map((o) => (
+              <div key={o.key}>
+                <Label className="text-[10px] font-bold uppercase tracking-wider">{o.label}</Label>
+                <Select value={filters[o.key] === '' ? '__all' : filters[o.key]} onValueChange={(v) => setFilters((f) => ({ ...f, [o.key]: v === '__all' ? '' : v }))}>
+                  <SelectTrigger className="h-9 text-sm mt-1" data-testid={`option-${o.key}`}><SelectValue /></SelectTrigger>
+                  <SelectContent position="popper" side="bottom" sideOffset={4} avoidCollisions={false}>
+                    {o.choices.map((c) => <SelectItem key={c.value || '__all'} value={c.value === '' ? '__all' : c.value}>{c.label}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </div>
+  ));
+
+
   return (
     <div className="space-y-4">
       <Card>
@@ -1083,17 +967,7 @@ const ExtraReport = ({ kind, classes, sections }) => {
                 </Select>
               </div>
             )}
-            {(cfg.options || []).map((o) => (
-              <div key={o.key}>
-                <Label className="text-[10px] font-bold uppercase tracking-wider">{o.label}</Label>
-                <Select value={filters[o.key] === '' ? '__all' : filters[o.key]} onValueChange={(v) => setFilters((f) => ({ ...f, [o.key]: v === '__all' ? '' : v }))}>
-                  <SelectTrigger className="h-9 text-sm mt-1" data-testid={`option-${o.key}`}><SelectValue /></SelectTrigger>
-                  <SelectContent position="popper" side="bottom" sideOffset={4} avoidCollisions={false}>
-                    {o.choices.map((c) => <SelectItem key={c.value || '__all'} value={c.value === '' ? '__all' : c.value}>{c.label}</SelectItem>)}
-                  </SelectContent>
-                </Select>
-              </div>
-            ))}
+            {!cfg.optionsLast && optionsBlock}
             {!cfg.noDuration && !cfg.needsStudent && (
             <div>
               <Label className="text-[10px] font-bold uppercase tracking-wider">Search Duration <span className="text-red-500">*</span></Label>
@@ -1156,6 +1030,7 @@ const ExtraReport = ({ kind, classes, sections }) => {
                 </Select>
               </div>
             )}
+            {cfg.collectedBy && <CollectByFields collectors={collectors} filters={filters} setFilters={setFilters} />}
             {cfg.paymentMethod && (
               <div>
                 <Label className="text-[10px] font-bold uppercase tracking-wider">Payment Method</Label>
@@ -1168,17 +1043,18 @@ const ExtraReport = ({ kind, classes, sections }) => {
                 </Select>
               </div>
             )}
+            {cfg.optionsLast && optionsBlock}
           </div>
 
           {filters.duration === 'custom' && !cfg.noDuration && !cfg.needsStudent && (
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <Label className="text-[10px] font-bold uppercase tracking-wider">Start Date</Label>
-                <div className="mt-1"><SessionDatePicker value={filters.start_date} onChange={(v) => setFilters((f) => ({ ...f, start_date: v }))} /></div>
+                <div className="mt-1"><ReportDatePicker value={filters.start_date} onChange={(v) => setFilters((f) => ({ ...f, start_date: v }))} /></div>
               </div>
               <div>
                 <Label className="text-[10px] font-bold uppercase tracking-wider">End Date</Label>
-                <div className="mt-1"><SessionDatePicker value={filters.end_date} onChange={(v) => setFilters((f) => ({ ...f, end_date: v }))} /></div>
+                <div className="mt-1"><ReportDatePicker value={filters.end_date} onChange={(v) => setFilters((f) => ({ ...f, end_date: v }))} /></div>
               </div>
             </div>
           )}
@@ -1237,8 +1113,8 @@ const ExtraReport = ({ kind, classes, sections }) => {
                     <div className="text-pink-500">No data available in table</div>
                     <div className="text-xs text-muted-foreground mt-2">No data available.</div>
                   </TableCell></TableRow>
-                ) : filtered.map((r, i) => (
-                  <TableRow key={`${r.receipt_number || r.admission_number}-${i}`} data-testid={`${kind}-report-row`}>
+                ) : shown.map((r, i) => (
+                  <TableRow key={`${r.receipt_number || r.admission_number}-${r.payment_id || ''}-${i}`} data-testid={`${kind}-report-row`} className={r.is_subtotal ? 'bg-slate-50 font-semibold' : undefined}>
                     {cfg.columns.map((c) => <TableCell key={c.label} className="text-sm">{c.render ? c.render(r) : c.value(r)}</TableCell>)}
                     {cfg.entryKind && isAdmin && (
                       <TableCell>
@@ -1258,6 +1134,16 @@ const ExtraReport = ({ kind, classes, sections }) => {
               </TableBody>
             </Table>
           </div>
+          {cfg.paginate && searched && filtered.length > PAGE_SIZE && (
+            <div className="flex items-center justify-between gap-3 pt-3 text-xs text-muted-foreground" data-testid="report-pager">
+              <span>Showing {(page - 1) * PAGE_SIZE + 1}–{Math.min(page * PAGE_SIZE, filtered.length)} of {filtered.length}</span>
+              <span className="flex items-center gap-2">
+                <Button type="button" size="sm" variant="outline" className="h-8" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>Previous</Button>
+                <span>Page {page} of {pageCount}</span>
+                <Button type="button" size="sm" variant="outline" className="h-8" disabled={page >= pageCount} onClick={() => setPage((p) => Math.min(pageCount, p + 1))}>Next</Button>
+              </span>
+            </div>
+          )}
         </CardContent>
       </Card>
       <Dialog open={!!remarkEdit} onOpenChange={(open) => { if (!open) setRemarkEdit(null); }}>
@@ -1408,37 +1294,33 @@ export const ScrollRow = ({ children, className = '', ...rest }) => {
 
 // ─── Main entry ──────────────────────────────────────────────────────────────
 
-// Fee Reports is the school's own list of seven; every other report stays available in its own group.
+// Every report, laid out in three columns (the school's own arrangement). The Fees page shows all of them; the Reports page shows
+// the ones in its own category.
+const REPORT_LABELS = {
+  balanceStatement: 'Balance Fees Statement', statement: 'Fees Statement', online: 'Online Fees Collection Report',
+  dueFees: 'Due Fees Report', balance: 'Balance Fees Report', balanceRemark: 'Balance Fees Report With Remark',
+  payroll: 'Payroll Report', onlineAdmission: 'Online Admission Fees Collection Report',
+  daily: 'Daily Collection Report', collection: 'Fees Collection Report', payment: 'Payment Report',
+  income: 'Income Report', incomeGroup: 'Income Group Report',
+};
+const REPORT_COLUMNS = [
+  ['balanceStatement', 'statement', 'online'],
+  ['dueFees', 'balance', 'balanceRemark', 'payroll', 'onlineAdmission'],
+  ['daily', 'collection', 'payment', 'income', 'incomeGroup'],
+];
 const REPORT_GROUPS = [
-  { key: 'fee', label: 'Fee Reports', tabs: [
-    { key: 'balanceStatement', label: 'Balance Fees Statement' },
-    { key: 'statement', label: 'Fees Statement' },
-    { key: 'collection', label: 'Fees Collection Report' },
-    { key: 'due', label: 'Due Fees Report' },
-    { key: 'balance', label: 'Balance Fees Report' },
-    { key: 'balanceRemark', label: 'Balance Fees Report With Remark' },
-    { key: 'onlineAdmission', label: 'Online Admission Fees Collection Report' },
-  ] },
-  { key: 'collection', label: 'Collection Reports', tabs: [
-    { key: 'daily', label: 'Daily Collection Report' },
-    { key: 'collection', label: 'Fees Collection Report' },
-  ] },
-  { key: 'income', label: 'Income Reports', tabs: [
-    { key: 'income', label: 'Income Report' },
-    { key: 'incomeGroup', label: 'Income Group Report' },
-    { key: 'incomeExpense', label: 'Income Expense Balance Report' },
-  ] },
-  { key: 'financeOther', label: 'Other Finance Reports', tabs: [
-    { key: 'expense', label: 'Expense Report' },
-    { key: 'expenseGroup', label: 'Expense Group Report' },
-    { key: 'payroll', label: 'Payroll Report' },
-  ] },
+  { key: 'fee', label: 'Fee Reports', tabs: Object.keys(REPORT_LABELS) },
+  { key: 'collection', label: 'Collection Reports', tabs: ['daily', 'collection', 'payment'] },
+  { key: 'income', label: 'Income Reports', tabs: ['income', 'incomeGroup'] },
+  { key: 'financeOther', label: 'Other Finance Reports', tabs: ['payroll'] },
 ];
 
-// `groups` limits which report categories are shown (the Fees page shows only 'fee'; the Reports page shows the rest).
+// `groups` limits which reports are shown (the Fees page passes 'fee' = every report; the Reports page shows its own categories).
 const FeesReports = ({ groups }) => {
   const visibleGroups = groups ? REPORT_GROUPS.filter((g) => groups.includes(g.key)) : REPORT_GROUPS;
-  const [active, setActive] = useState(visibleGroups[0].tabs[0].key);
+  const visibleKeys = new Set(visibleGroups.flatMap((g) => g.tabs));
+  const columns = REPORT_COLUMNS.map((col) => col.filter((k) => visibleKeys.has(k))).filter((col) => col.length);
+  const [active, setActive] = useState(visibleKeys.has('collection') ? 'collection' : columns[0][0]);
   const [classes, setClasses] = useState([]);
   const [sections, setSections] = useState([]);
 
@@ -1467,39 +1349,25 @@ const FeesReports = ({ groups }) => {
     return () => { cancelled = true; };
   }, []);
 
-  useEffect(() => { document.querySelector(`[data-testid="report-tab-${active}"]`)?.scrollIntoView({ inline: 'nearest', block: 'nearest' }); }, [active]);
-  const activeGroup = visibleGroups.find((g) => g.tabs.some((t) => t.key === active)) || visibleGroups[0];
-
   return (
     <div className="space-y-4">
-      {/* Same tab component and look as the Collect / Reports / Fee Config tabs above */}
-      {visibleGroups.length > 1 && (
-      <Tabs value={activeGroup.key} onValueChange={(k) => { const g = visibleGroups.find((x) => x.key === k); if (g && g.key !== activeGroup.key) setActive(g.tabs[0].key); }}>
-        <TabsList className="rounded-xl h-10 bg-slate-100 max-w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden justify-start" data-testid="reports-groups">
-          {visibleGroups.map((g) => (
-            <TabsTrigger key={g.key} value={g.key} data-testid={`report-group-${g.key}`} className="rounded-xl text-xs uppercase tracking-wider font-semibold shrink-0">
-              {g.label}
-            </TabsTrigger>
-          ))}
-        </TabsList>
-      </Tabs>
-      )}
-
-      <ScrollRow>
-        <Tabs value={active} onValueChange={setActive}>
-          <TabsList className="rounded-xl h-10 bg-slate-100 w-max justify-start" aria-label={`${activeGroup.label} reports`} data-testid="reports-nav">
-            {activeGroup.tabs.map((t) => (
-              <TabsTrigger key={t.key} value={t.key} data-testid={`report-tab-${t.key}`} className="rounded-xl text-xs font-semibold gap-2 shrink-0">
-                {t.label}
-              </TabsTrigger>
+      {/* Report selection: every report, in three columns; the open one is highlighted */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-x-6 gap-y-1 rounded-xl border border-slate-200 bg-white p-3" data-testid="reports-nav" role="tablist" aria-label="Reports">
+        {columns.map((col, ci) => (
+          <div key={ci} className="space-y-1">
+            {col.map((k) => (
+              <button key={k} type="button" role="tab" aria-selected={active === k} onClick={() => setActive(k)} data-testid={`report-tab-${k}`}
+                className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-sm text-left transition-colors ${active === k ? 'bg-blue-100 text-blue-900 font-semibold' : 'text-slate-700 hover:bg-slate-50'}`}>
+                <FileText className="h-4 w-4 shrink-0 text-slate-500" />
+                <span>{REPORT_LABELS[k]}</span>
+              </button>
             ))}
-          </TabsList>
-        </Tabs>
-      </ScrollRow>
+          </div>
+        ))}
+      </div>
 
       <div className="min-w-0 space-y-4">
         {active === 'collection' ? <CollectionReport classes={classes} sections={sections} />
-          : active === 'due' ? <DueReport classes={classes} sections={sections} />
           : <ExtraReport key={active} kind={active} classes={classes} sections={sections} />}
       </div>
     </div>

@@ -972,11 +972,11 @@ export default function UpgradationPage() {
                         const currentIdx = selected
                           ? active.findIndex(c => c.name === selected.class_name)
                           : -1;
-                        // Only classes after the student's current class are valid targets.
-                        // If we can't find the student's current class, fall through to showing all.
-                        const eligible = currentIdx >= 0 ? active.slice(currentIdx + 1) : active;
+                        // The student's current class AND every class after it are valid targets: a student who stays back
+                        // repeats the same class. If we can't find the current class, fall through to showing all.
+                        const eligible = currentIdx >= 0 ? active.slice(currentIdx) : active;
                         return eligible.map(c => (
-                          <SelectItem key={c.name} value={c.name}>{c.name}</SelectItem>
+                          <SelectItem key={c.name} value={c.name}>{c.name}{selected && c.name === selected.class_name ? ' (current class — stays back)' : ''}</SelectItem>
                         ));
                       })()}
                     </SelectContent>
@@ -996,7 +996,7 @@ export default function UpgradationPage() {
                     <SelectContent>
                       {sectionOptions.map(s => (
                         <SelectItem key={s.section_name} value={s.section_name}>
-                          {isStreamClass(toClass) ? s.section_name : `${s.section_name} (cap: ${s.capacity || 40})`}
+                          {isStreamClass(toClass) ? s.section_name : `${s.section_name} (cap: ${s.capacity || 40})`}{selected && toClass === selected.class_name && s.section_name === selected.section ? ' · current section' : ''}
                         </SelectItem>
                       ))}
                     </SelectContent>

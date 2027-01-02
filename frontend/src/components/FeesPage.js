@@ -118,6 +118,7 @@ const FeesPage = () => {
   // Accountants: payments are always recorded with today's date, and they cannot set discounts.
   const isAccountantOnly = user?.role === 'accountant';
   const noDiscountAccess = isAccountantOnly && !user?.can_apply_discount;     // an admin controls this per accountant account
+  const canGiveDiscount = isAdmin && !noDiscountAccess;                        // admin, or an accountant an admin has allowed
 
   const [activeTab, setActiveTab] = useState(
     searchParams.get('tab') || (isParent || isStudent ? 'my-fees' : 'collect')
@@ -141,7 +142,9 @@ const FeesPage = () => {
 
   // Student ledger / collect
   const [students, setStudents] = useState([]);
-  const [selectedStudentId, setSelectedStudentId] = useState('');
+  // /fees?student=<id> (the Students page "Collect Fees" item) opens that student's fees straight away
+  const [selectedStudentId, setSelectedStudentId] = useState(() => (isAdmin ? (searchParams.get('student') || '') : ''));
+  const prevViewSession = useRef(null);
   const [studentLedger, setStudentLedger] = useState(null);
   const [loadingLedger, setLoadingLedger] = useState(false);
   const [myChildren, setMyChildren] = useState([]);
@@ -153,9 +156,15 @@ const FeesPage = () => {
   // Payment dialog
   const [showPayDialog, setShowPayDialog] = useState(false);
   const [payLedgerIds, setPayLedgerIds] = useState([]);
-  const freshPayForm = () => ({ method: 'cash', transaction_id: '', remarks: '', payment_date: todayDDMMYYYY(), split_cash: '', split_online: '', partial_amount: '' });
+  const freshPayForm = () => ({ method: 'cash', transaction_id: '', remarks: '', payment_date: todayDDMMYYYY(), split_cash: '', split_online: '', partial_amount: '',
+    discount_heads: {}, discount_mode: 'amount', discount_total: '', discount_category: '', discount_reason: '',
+    discount_open: false });
+  // discount_heads: { fee_component: 'rupees' } typed by the person collecting. discount_total (Rs or %) is used ONLY when no fee
+  // has an amount typed against it - then it is taken off the total of the selected fees.
   const [payForm, setPayForm] = useState(freshPayForm);
+  const payCatRef = useRef(null);
   const [processingPayment, setProcessingPayment] = useState(false);
+  const [payingAction, setPayingAction] = useState('');   // which button was pressed: 'collect' | 'print' (only that one shows the spinner)
 
   // Admission fee payment dialog
   const [showAdmissionPayDialog, setShowAdmissionPayDialog] = useState(false);
@@ -350,11 +359,16 @@ const FeesPage = () => {
     // Only clear the selected student for admins — parents/students stay on
     // their own record regardless of which session is viewed.
     if (isAdmin) {
-      setSelectedStudentId('');
-      setStudentLedger(null);
-      setStudentSearch('');
-      setStudentSearchResults([]);
+      // only a real switch from one session to another clears the student; page load does not (so a student chosen through
+      // /fees?student=<id> stays)
+      if (prevViewSession.current && prevViewSession.current !== viewSession) {
+        setSelectedStudentId('');
+        setStudentLedger(null);
+        setStudentSearch('');
+        setStudentSearchResults([]);
+      }
     }
+    prevViewSession.current = viewSession;
     setPayLedgerIds([]);
     // Refresh the bulk student/concession list for the newly selected session
     // so it doesn't linger on the previous year's data (the due chart and
@@ -450,7 +464,9 @@ const FeesPage = () => {
       return;
     }
     payInFlight.current = true;
+    setPayingAction(printAfter ? 'print' : 'collect');
     setProcessingPayment(true);
+    let discountApplied = false;
     try {
       const payload = {
         student_id: selectedStudentId,
@@ -479,6 +495,23 @@ const FeesPage = () => {
         // selected entries oldest-first when it's less than the full due).
         payload.amount = cash + online;
       }
+      // A discount typed in this dialog is saved FIRST (same endpoint, category rules and audit trail as "Apply Discount"),
+      // then the payment is taken on what is left.
+      if (canGiveDiscount && payForm.method !== 'pos_terminal' && payDisc.items.length > 0) {
+        if (!payForm.discount_category) {
+          toast.error('Choose a discount category');
+          payCatRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          payCatRef.current?.querySelector('button')?.focus({ preventScroll: true });
+          return;
+        }
+        await api.post('/fees/concession', {
+          student_id: selectedStudentId,
+          discounts: payDisc.items.map(x => ({ fee_component: x.h.comp, amount: x.unit })),
+          reason: payForm.discount_reason || 'Discount at fee collection',
+          category_id: payForm.discount_category,
+        });
+        discountApplied = true;
+      }
       const res = await api.post('/fees/pay', payload);
       toast.success(res.data.message);
       setShowPayDialog(false);
@@ -504,7 +537,15 @@ const FeesPage = () => {
       fetchAdminData();
       openReceiptPreview(res.data.payment?.payment_id, res.data.receipt_number, undefined, printAfter === true);
     } catch (e) {
-      toast.error(e.response?.data?.detail || 'Payment failed');
+      if (discountApplied) {
+        // the discount is already saved: clear it from the form so a retry does not apply it again, and show the new balance
+        toast.error(`${e.response?.data?.detail || 'Payment failed'}. The discount was saved; collect again on the new amount.`);
+        setPayForm(f => ({ ...f, discount_heads: {}, discount_category: '', discount_reason: '' }));
+        invalidatePrefix('fees:');
+        api.get(`/fees/ledger/${selectedStudentId}`).then(lr => setStudentLedger(lr.data)).catch(() => {});
+      } else {
+        toast.error(e.response?.data?.detail || 'Payment failed');
+      }
     } finally { payInFlight.current = false; setProcessingPayment(false); }
   };
 
@@ -635,6 +676,14 @@ const FeesPage = () => {
       .catch(() => setConcessionCategories([]));
   }, [showConcessionDialog]);
 
+  // the Collect Payment dialog offers an optional discount too: load the enabled categories when it opens
+  useEffect(() => {
+    if (!showPayDialog || !canGiveDiscount) return;
+    api.get('/fees/discount-categories')
+      .then((res) => setConcessionCategories(Array.isArray(res.data) ? res.data : []))
+      .catch(() => setConcessionCategories([]));
+  }, [showPayDialog, canGiveDiscount]);
+
   const [discountLedger, setDiscountLedger] = useState(null);
   const [confirmRemoveHead, setConfirmRemoveHead] = useState(null);
   useEffect(() => {
@@ -678,6 +727,56 @@ const FeesPage = () => {
       toast.error(e.response?.data?.detail || 'Could not remove the discount');
     }
   };
+
+  // Discount while collecting. The person collecting decides, fee by fee, what comes off: nothing is worked out for them.
+  // Only the selected fees that are still unpaid (pending / overdue) can be discounted; a part-paid fee cannot.
+  const payDisc = (() => {
+    const L = studentLedger?.ledger || {};
+    const all = [...(L.one_time || []), ...(L.yearly || []), ...(L.monthly || [])];
+    const sibPart = (e) => (/sibling/i.test(e.concession_reason || '') && e.concession_amount > 0 ? Number(e.concession_amount) : 0);
+    const dueOf = (e) => Math.max(0, Number(e.remaining_balance > 0 ? e.remaining_balance : (e.net_amount - (e.amount_paid || 0))));
+    const selected = all.filter(e => payLedgerIds.includes(e.ledger_id));
+    const map = new Map();
+    selected.filter(e => e.status === 'pending' || e.status === 'overdue').forEach(e => {
+      const comp = e.fee_component || e.fee_type;
+      const h = map.get(comp) || { comp, monthly: e.fee_type === 'monthly', label: '', count: 0, top: 0, current: 0, due: 0 };
+      h.label = h.label || (h.monthly ? String(e.description || comp).split(' — ')[0] : String(e.description || comp).replace(' (seeded due)', ''));
+      h.count += 1;
+      h.due += dueOf(e);
+      h.top = Math.max(h.top, Number(e.gross_amount || 0) - sibPart(e));
+      h.current = Math.max(h.current, Number(e.concession_amount || 0) - sibPart(e));
+      map.set(comp, h);
+    });
+    const heads = [...map.values()];
+    // 1) fees the person chose, with the amount they typed for each
+    const manual = heads
+      .map(h => {
+        const typed = parseFloat(payForm.discount_heads?.[h.comp]);
+        if (!(typed > 0)) return null;
+        const unit = Math.round(Math.min(typed, h.top) * 100) / 100;
+        return { h, typed, unit, off: Math.round((unit - h.current) * h.count * 100) / 100 };
+      })
+      .filter(Boolean);
+    // 2) no fee chosen: one total (Rs or %) off everything selected, shared over those fees in proportion to what each still owes
+    const base = heads.reduce((t, h) => t + h.due, 0);
+    const v = Math.max(0, parseFloat(payForm.discount_total) || 0);
+    const wanted = manual.length ? 0 : Math.round(Math.min(payForm.discount_mode === 'percent' ? base * Math.min(v, 100) / 100 : v, base) * 100) / 100;
+    let left = wanted;
+    const live = heads.filter(h => h.due > 0);
+    const auto = wanted > 0 ? live.map((h, i) => {
+      const share = i === live.length - 1 ? left : Math.min(left, Math.round(wanted * h.due / base * 100) / 100);
+      left = Math.round((left - share) * 100) / 100;
+      const unit = Math.round(Math.min(h.current + share / h.count, h.top) * 100) / 100;
+      return { h, unit, off: Math.round((unit - h.current) * h.count * 100) / 100 };
+    }).filter(x => x.off > 0) : [];
+    const items = manual.length ? manual : auto;
+    const off = Math.round(items.reduce((t, x) => t + x.off, 0) * 100) / 100;
+    const totalDue = Math.round(selected.reduce((t, e) => t + dueOf(e), 0) * 100) / 100;
+    return { heads, items, off, totalDue, base, source: manual.length ? 'fees' : 'total', totalTyped: v };
+  })();
+  const payCatMissing = payDisc.items.length > 0 && !payForm.discount_category;
+  // what is left to collect once the discount being entered is taken off, and the amount this collection is for
+  const payToCollect = Math.max(0, Math.round((payDisc.totalDue - payDisc.off) * 100) / 100);
 
   const reloadConcessionCategories = () => api.get('/fees/discount-categories')
     .then((res) => setConcessionCategories(Array.isArray(res.data) ? res.data : []))
@@ -1885,11 +1984,11 @@ const FeesPage = () => {
         setShowPayDialog(open);
         if (!open) setPayForm(freshPayForm());
       }}>
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Collect Payment</DialogTitle>
             <DialogDescription>
-              {payLedgerIds.length} entry/entries selected
+              {payLedgerIds.length} {payLedgerIds.length === 1 ? 'entry' : 'entries'} selected · <strong className="text-slate-900" data-testid="pay-selected-amount">Rs.{payToCollect.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</strong> to collect{payDisc.off > 0 ? ' (after the discount below)' : ''}
             </DialogDescription>
           </DialogHeader>
           <div className="py-3 space-y-3">
@@ -1928,8 +2027,8 @@ const FeesPage = () => {
               />
               <p className="text-[10px] text-slate-400 mt-1">Pick the date from the calendar. Any earlier date can be chosen (a back-dated payment).</p>
             </div>
-            {/* Partial amount — only when exactly one entry is selected */}
-            {payLedgerIds.length === 1 && (() => {
+            {/* Partial amount — only when exactly one entry is selected; with Split the Cash + Online amounts ARE the amount, so it is hidden */}
+            {payLedgerIds.length === 1 && payForm.method !== 'split' && (() => {
               const all = [
                 ...(studentLedger?.ledger?.one_time || []),
                 ...(studentLedger?.ledger?.yearly || []),
@@ -1960,6 +2059,126 @@ const FeesPage = () => {
                     Enter a smaller amount to record a partial payment.
                   </p>
                 </div>
+              );
+            })()}
+            {/* Optional discount while collecting: admin, or an accountant an admin has allowed. Collapsed until wanted. */}
+            {(() => {
+              const inr = (n) => Number(n).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+              const numOnly = (s) => { const x = s.replace(/[^0-9.]/g, ''); const i = x.indexOf('.'); return i < 0 ? x : x.slice(0, i + 1) + x.slice(i + 1).replace(/\./g, ''); };
+              const discountShown = canGiveDiscount && payForm.method !== 'pos_terminal' && payDisc.heads.length > 0;
+              const discountOpen = payForm.discount_open || payDisc.items.length > 0;
+              if (!discountShown) return null;
+              return (
+              <section data-testid="collect-discount">
+                <button type="button" onClick={() => setPayForm(f => ({ ...f, discount_open: !discountOpen }))}
+                  className="w-full flex items-center justify-between rounded-xl border border-slate-200 px-3 py-2 text-left hover:bg-slate-50" data-testid="collect-discount-toggle" aria-expanded={discountOpen}>
+                  <span>
+                    <span className="block text-sm font-semibold text-slate-900">Apply Discount (Optional)</span>
+                    <span className="block text-[11px] text-slate-500">{discountOpen ? 'Choose the fee, or enter one total.' : 'Expand to apply or modify a discount.'}</span>
+                  </span>
+                  <span className="flex items-center gap-2 shrink-0">
+                    {payDisc.off > 0 && <span className="text-xs font-bold text-green-700">−Rs.{inr(payDisc.off)}</span>}
+                    {discountOpen ? <ChevronDown className="h-4 w-4 text-slate-500" /> : <ChevronRight className="h-4 w-4 text-slate-500" />}
+                  </span>
+                </button>
+                {discountOpen && (
+                  <div className="mt-2 border border-slate-200 rounded-xl p-3 space-y-3">
+                    <div className="rounded-lg bg-slate-50 px-3 py-2 text-[11px] text-slate-600 space-y-0.5">
+                      <p>A new amount replaces any discount the fee already has.</p>
+                      <p>On a monthly fee the discount applies to <b>every unpaid month</b> and stays until someone removes it.</p>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div ref={payCatRef}>
+                        <Label className="text-xs font-bold uppercase tracking-wider">Category{payCatMissing && <span className="text-red-600"> *</span>}</Label>
+                        <div className={payCatMissing ? 'rounded-md ring-2 ring-red-500' : ''}>
+                          <DiscountCategoryPicker
+                            value={payForm.discount_category}
+                            onChange={v => setPayForm(f => ({ ...f, discount_category: v }))}
+                            categories={concessionCategories}
+                            testId="collect-discount-category"
+                          />
+                        </div>
+                        {payCatMissing && <p className="text-[11px] text-red-600 mt-1" data-testid="collect-discount-category-error">Choose a category for this discount (required).</p>}
+                      </div>
+                      <div>
+                        <Label className="text-xs font-bold uppercase tracking-wider">Reason</Label>
+                        <Input className="mt-1 h-9 text-sm" placeholder="e.g. Scholarship" value={payForm.discount_reason}
+                          onChange={e => setPayForm(f => ({ ...f, discount_reason: e.target.value }))} data-testid="collect-discount-reason" />
+                      </div>
+                    </div>
+
+                    <div>
+                      <Label className="text-xs font-bold uppercase tracking-wider">Discount on a fee <span className="text-slate-400 font-normal normal-case">(you choose which)</span></Label>
+                      <div className="mt-1 border border-slate-200 rounded-lg divide-y divide-slate-100" data-testid="collect-discount-heads">
+                        {payDisc.heads.map(h => {
+                          const raw = payForm.discount_heads?.[h.comp] ?? '';
+                          const amt = parseFloat(raw) || 0;
+                          return (
+                            <div key={h.comp} className="px-3 py-1.5">
+                              <div className="flex items-center gap-3">
+                                <div className="flex-1 min-w-0">
+                                  <div className="text-sm font-medium truncate">{h.label}</div>
+                                  <div className="text-[11px] text-slate-500">
+                                    Rs.{inr(h.top)}{h.monthly ? ' a month' : ''}{h.current > 0 ? ` · discount now Rs.${inr(h.current)}` : ''}
+                                  </div>
+                                </div>
+                                <div className="relative w-24">
+                                  <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] text-slate-400 pointer-events-none">Rs.</span>
+                                  <Input type="text" inputMode="decimal" placeholder="0" className="h-8 text-sm pl-8 text-right" value={raw}
+                                    onChange={e => { const v = numOnly(e.target.value); setPayForm(f => ({ ...f, discount_heads: { ...(f.discount_heads || {}), [h.comp]: v } })); }}
+                                    data-testid={`collect-discount-${h.comp}`} />
+                                </div>
+                              </div>
+                              {amt > h.top && <p className="text-[11px] text-red-600">More than the fee (Rs.{inr(h.top)}); only that much will be taken off.</p>}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div>
+                      <Label className="text-xs font-bold uppercase tracking-wider">Or one total discount <span className="text-slate-400 font-normal normal-case">(used only if no fee above has an amount)</span></Label>
+                      <div className="mt-1 flex items-center gap-2">
+                        <div className="relative flex-1">
+                          <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] text-slate-400 pointer-events-none">{payForm.discount_mode === 'percent' ? '%' : 'Rs.'}</span>
+                          <Input type="text" inputMode="decimal" placeholder="0" className="h-9 text-sm pl-8 text-right" value={payForm.discount_total}
+                            disabled={payDisc.source === 'fees'}
+                            onChange={e => { const v = numOnly(e.target.value); setPayForm(f => ({ ...f, discount_total: v })); }}
+                            data-testid="collect-discount-total" />
+                        </div>
+                        <div className="flex rounded-lg border border-slate-200 overflow-hidden h-9" role="group" aria-label="Discount type">
+                          {[['amount', 'Rs.'], ['percent', '%']].map(([m, t]) => (
+                            <button key={m} type="button" onClick={() => setPayForm(f => ({ ...f, discount_mode: m, discount_total: '' }))}
+                              className={`px-3 text-sm font-semibold ${payForm.discount_mode === m ? 'bg-slate-900 text-white' : 'bg-white text-slate-600'}`}
+                              data-testid={`collect-discount-mode-${m}`}>{t}</button>
+                          ))}
+                        </div>
+                      </div>
+                      {payDisc.source === 'fees' && <p className="text-[11px] text-slate-500 mt-1">Amounts are typed against fees above, so those are used.</p>}
+                      {payDisc.source === 'total' && payForm.discount_mode === 'percent' && payDisc.totalTyped > 100 && <p className="text-[11px] text-red-600 mt-1">A discount cannot be more than 100%; 100% will be used.</p>}
+                      {payDisc.source === 'total' && payForm.discount_mode !== 'percent' && payDisc.totalTyped > payDisc.base && <p className="text-[11px] text-red-600 mt-1">More than what is due (Rs.{inr(payDisc.base)}); only that much will be taken off.</p>}
+                    </div>
+
+                    {payDisc.source === 'total' && payDisc.items.length > 0 && (
+                      <div className="border border-slate-200 rounded-lg divide-y divide-slate-100" data-testid="collect-discount-split">
+                        <p className="px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-500 bg-slate-50">Shared over the selected fees</p>
+                        {payDisc.items.map(x => (
+                          <div key={x.h.comp} className="px-3 py-1 flex items-center gap-3 text-sm">
+                            <span className="flex-1 min-w-0 truncate">{x.h.label}</span>
+                            <span className="text-[11px] text-slate-500">{x.h.monthly ? `Rs.${inr(x.unit)} a month` : ''}</span>
+                            <span className="font-medium">-Rs.{inr(x.off)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {payDisc.items.length > 0 && (
+                      <div className="rounded-lg bg-slate-50 px-3 py-2 text-sm" data-testid="collect-discount-summary">
+                        Discount <b className="text-green-700">−Rs.{inr(payDisc.off)}</b> · Balance due <b>Rs.{inr(payToCollect)}</b>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
               );
             })()}
             <div>
@@ -2038,12 +2257,21 @@ const FeesPage = () => {
             ) : (
               <>
                 <Button
+                  onClick={() => paySelected(false)}
+                  disabled={processingPayment}
+                  className="bg-slate-900 hover:bg-slate-800 text-white"
+                  data-testid="collect-btn"
+                >
+                  {processingPayment && payingAction === 'collect' ? <Loader2 className="h-3 w-3 mr-2 animate-spin" /> : <CreditCard className="h-3 w-3 mr-2" />}
+                  Collect
+                </Button>
+                <Button
                   onClick={() => paySelected(true)}
                   disabled={processingPayment}
                   className="bg-orange-500 hover:bg-orange-600 text-white"
                   data-testid="collect-print-btn"
                 >
-                  {processingPayment ? <Loader2 className="h-3 w-3 mr-2 animate-spin" /> : <Printer className="h-3 w-3 mr-2" />}
+                  {processingPayment && payingAction === 'print' ? <Loader2 className="h-3 w-3 mr-2 animate-spin" /> : <Printer className="h-3 w-3 mr-2" />}
                   Collect &amp; Print
                 </Button>
               </>
@@ -3013,20 +3241,33 @@ const LedgerView = ({
         );
       })}
 
-      {/* Payment history — every fee that has been paid in full */}
+      {/* Payment history — every fee paid in full, and every part-payment taken on a fee that is not fully paid yet */}
       {(() => {
         const payById = Object.fromEntries((payments || []).map(p => [p.payment_id, p]));
         const paidRows = ['one_time', 'yearly', 'monthly'].flatMap(k => view[k] || [])
           .filter(e => e.status === 'paid')
           .sort((x, y) => String(y.paid_date || '').localeCompare(String(x.paid_date || '')));
-        if (paidRows.length === 0) return null;
+        // A fee with money paid but a balance left: one line per payment taken on it (a split or partial payment is listed too).
+        const partRows = ['one_time', 'yearly', 'monthly'].flatMap(k => view[k] || [])
+          .filter(e => e.status !== 'paid' && (Number(e.amount_paid) || 0) > 0.005)
+          .flatMap(e => {
+            const bal = Math.max(0, Math.round(((Number(e.net_amount) || 0) - (Number(e.amount_paid) || 0)) * 100) / 100);
+            const allocs = (e.payment_allocations || []).filter(a => a.payment_id && Number(a.amount) > 0);
+            return (allocs.length ? allocs : [{ payment_id: e.payment_id, amount: e.amount_paid }])
+              .map(a => ({ e, payId: a.payment_id, amount: Number(a.amount), partial: true, balance: bal }));
+          });
+        const historyRows = [
+          ...paidRows.map(e => ({ e, payId: e.payment_id, amount: e.amount_paid || e.net_amount, partial: false })),
+          ...partRows,
+        ].sort((x, y) => String((payById[y.payId] || {}).payment_date || y.e.paid_date || '').localeCompare(String((payById[x.payId] || {}).payment_date || x.e.paid_date || '')));
+        if (historyRows.length === 0) return null;
         const dmy = (d) => (d ? (isoToDDMMYYYY(String(d).slice(0, 10)) || d) : '—');
         return (
           <div className="border border-slate-200 rounded-2xl overflow-hidden">
             <div className="px-4 py-3 bg-slate-50 font-bold text-sm text-slate-900 flex flex-wrap items-center justify-between gap-2">
               <span>
                 Payment History
-                <span className="ml-2 text-xs font-normal text-slate-500">{paidRows.length} paid</span>
+                <span className="ml-2 text-xs font-normal text-slate-500">{paidRows.length} paid{partRows.length > 0 ? ` · ${partRows.length} part-payment${partRows.length === 1 ? '' : 's'}` : ''}</span>
               </span>
               {canCombine && (
                 <span className="flex items-center gap-2">
@@ -3058,27 +3299,32 @@ const LedgerView = ({
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {paidRows.map(e => {
-                    const pay = payById[e.payment_id] || {};
+                  {historyRows.map(({ e, payId, amount, partial, balance }) => {
+                    const pay = payById[payId] || {};
                     return (
-                      <TableRow key={e.ledger_id} className="hover:bg-slate-50" data-testid={`paid-row-${e.ledger_id}`}>
+                      <TableRow key={`${e.ledger_id}:${payId}`} className="hover:bg-slate-50" data-testid={partial ? `part-row-${e.ledger_id}` : `paid-row-${e.ledger_id}`}>
                         {canCombine && (
                           <TableCell className="w-8">
-                            <input type="checkbox" className="rounded cursor-pointer" checked={combineIds.includes(e.ledger_id)}
-                              onChange={() => toggleCombine(e.ledger_id)} aria-label={`Include ${(e.description || '').replace(' (seeded due)', '')} on one receipt`}
-                              data-testid={`combine-${e.ledger_id}`} />
+                            {!partial && (
+                              <input type="checkbox" className="rounded cursor-pointer" checked={combineIds.includes(e.ledger_id)}
+                                onChange={() => toggleCombine(e.ledger_id)} aria-label={`Include ${(e.description || '').replace(' (seeded due)', '')} on one receipt`}
+                                data-testid={`combine-${e.ledger_id}`} />
+                            )}
                           </TableCell>
                         )}
-                        <TableCell className="text-xs font-mono font-semibold text-slate-900">{e.receipt_number || pay.receipt_number || '—'}</TableCell>
-                        <TableCell className="text-sm font-medium">{(e.description || '').replace(' (seeded due)', '')}</TableCell>
+                        <TableCell className="text-xs font-mono font-semibold text-slate-900">{(partial ? pay.receipt_number : (e.receipt_number || pay.receipt_number)) || '—'}</TableCell>
+                        <TableCell className="text-sm font-medium">
+                          {(e.description || '').replace(' (seeded due)', '')}
+                          {partial && <span className="ml-2 text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">Part payment · {fmt(balance)} still due</span>}
+                        </TableCell>
                         <TableCell className="text-xs text-slate-500">{dmy(e.due_date)}</TableCell>
-                        <TableCell className="text-sm">{dmy(e.paid_date || pay.payment_date)}</TableCell>
-                        <TableCell className="font-bold text-green-700">{fmt(e.amount_paid || e.net_amount)}</TableCell>
+                        <TableCell className="text-sm">{dmy(partial ? pay.payment_date : (e.paid_date || pay.payment_date))}</TableCell>
+                        <TableCell className="font-bold text-green-700">{fmt(amount)}</TableCell>
                         <TableCell className="text-sm">{pay.payment_method ? fmtPaymentMethod(pay.payment_method) : '—'}</TableCell>
                         <TableCell className="text-xs text-slate-500">{pay.transaction_id || '—'}</TableCell>
                         <TableCell>
                           <Button variant="ghost" size="sm" className="h-7 px-2 text-xs"
-                            onClick={() => (onDownloadEntryReceipt ? onDownloadEntryReceipt(e, studentId) : onDownloadReceipt(e.payment_id, e.ledger_id))}>
+                            onClick={() => (partial || !onDownloadEntryReceipt ? onDownloadReceipt(payId, e.ledger_id) : onDownloadEntryReceipt(e, studentId))}>
                             <Download className="h-3 w-3 mr-1" />PDF
                           </Button>
                         </TableCell>
@@ -3088,10 +3334,10 @@ const LedgerView = ({
                               title="Reverse this payment (admin only)" data-testid={`reverse-${e.ledger_id}`}
                               onClick={() => {
                                 // Only THIS fee is reversed, even when the receipt covered several fees.
-                                const share = Number((e.payment_allocations || []).find(a => a.payment_id === e.payment_id)?.amount ?? (e.amount_paid || e.net_amount) ?? 0);
+                                const share = partial ? amount : Number((e.payment_allocations || []).find(a => a.payment_id === e.payment_id)?.amount ?? (e.amount_paid || e.net_amount) ?? 0);
                                 setRevReason('');
                                 setRevDialog({
-                                  paymentId: e.payment_id, ledgerId: e.ledger_id, receipt: e.receipt_number || pay.receipt_number || '',
+                                  paymentId: payId, ledgerId: e.ledger_id, receipt: (partial ? pay.receipt_number : (e.receipt_number || pay.receipt_number)) || '',
                                   fees: [{ description: (e.description || '').replace(' (seeded due)', ''), amount: share }],
                                   total: share,
                                 });

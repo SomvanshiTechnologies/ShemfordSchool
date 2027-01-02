@@ -3432,6 +3432,7 @@ async def report_fees_collection(
     user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
     academic_year = await enforce_session_scope(user, request, academic_year, admin_all_sessions=True)
     return await _collect_report_rows(
+        collected_by=request.query_params.get("collected_by") or None,
         duration=duration, start_date=start_date, end_date=end_date,
         class_name=class_name, section=section, fee_type=fee_type,
         fee_component=fee_component, fee_month=fee_month,
@@ -3465,9 +3466,12 @@ async def _collect_report_rows(
     payment_method: Optional[str] = None,
     student_id: Optional[str] = None,
     academic_year: Optional[str] = None,
+    collected_by: Optional[str] = None,
 ) -> list:
     """Internal: shared query body used by JSON, PDF, and Excel report endpoints."""
     pay_query: dict = {}
+    if _collector_filter(collected_by) is not None:      # only the payments this person (or this role) collected
+        pay_query["collected_by"] = _collector_filter(collected_by)
     if academic_year:
         pay_query["academic_year"] = academic_year
     if duration != "all_time":
@@ -3561,6 +3565,7 @@ async def _collect_report_rows(
                 "class_section":    f"{s.get('class_name','')}{(' (' + s.get('section') + ')') if s.get('section') else ''}",
                 "fee_types":        cat,
                 "payments_count":   0,
+                "collected_by_ids": set(),
                 "total_collected":  0.0,
                 "last_payment_date": None,
                 "due_date":         None,
@@ -3570,6 +3575,7 @@ async def _collect_report_rows(
             for e in linked:
                 cat = _category(e)
                 row = _ensure(cat)
+                row["collected_by_ids"].add(p.get("collected_by"))
                 row["total_collected"] += _collected_by_payment(e, p.get("payment_id"))
                 row["payments_count"] += 1
                 d = e.get("due_date")
@@ -3580,14 +3586,17 @@ async def _collect_report_rows(
         else:
             # Payment with no linked ledger entries — bucket under "Fees".
             row = _ensure("Fees")
+            row["collected_by_ids"].add(p.get("collected_by"))
             row["total_collected"] += float(p.get("amount", 0))
             row["payments_count"] += 1
             if pd and (row["last_payment_date"] is None or pd > row["last_payment_date"]):
                 row["last_payment_date"] = pd
 
     rows = []
+    who = await _collector_display_names({i for r in per_row.values() for i in r["collected_by_ids"]})
     for row in per_row.values():
         row["total_collected"] = round(row["total_collected"], 2)
+        row["collected_by"] = ", ".join(sorted({who.get(i, i or "") for i in row.pop("collected_by_ids") if i}))
         rows.append(row)
     rows.sort(key=lambda r: (r["student_name"], r["fee_types"]))
     return rows
@@ -3791,6 +3800,7 @@ COLLECTION_EXPORT_COLUMNS = [
     ("Fees Type",        "fee_types",         _fmt_fee_types,  "L"),
     ("Due Date",         "due_date",          _fmt_date,       "C"),
     ("Last Payment",     "last_payment_date", _fmt_date,       "C"),
+    ("Collected By",     "collected_by",      _fmt_str,        "L"),
     ("Total Paid (Rs.)", "total_collected",   _fmt_inr,        "R"),
 ]
 
@@ -4064,6 +4074,7 @@ async def export_collection_excel(
     user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
     academic_year = await enforce_session_scope(user, request, academic_year, admin_all_sessions=True)
     rows = await _collect_report_rows(
+        collected_by=request.query_params.get("collected_by") or None,
         duration=duration, start_date=start_date, end_date=end_date,
         class_name=class_name, section=section, fee_type=fee_type,
         fee_component=fee_component, fee_month=fee_month,
@@ -4096,6 +4107,7 @@ async def export_collection_pdf(
     user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
     academic_year = await enforce_session_scope(user, request, academic_year, admin_all_sessions=True)
     rows = await _collect_report_rows(
+        collected_by=request.query_params.get("collected_by") or None,
         duration=duration, start_date=start_date, end_date=end_date,
         class_name=class_name, section=section, fee_type=fee_type,
         fee_component=fee_component, fee_month=fee_month,
@@ -4263,6 +4275,40 @@ def _payment_mode_text(p: dict) -> str:
     if parts:
         label += " (" + " + ".join(f"{lbl} {amt:,.2f}" for lbl, amt in parts) + ")"
     return label
+
+
+def _collector_filter(value):
+    """`collected_by` from a report: one user id, or several separated by commas (everyone of a role) -> a Mongo match value."""
+    ids = [x.strip() for x in str(value or "").split(",") if x.strip()]
+    if not ids:
+        return None
+    return ids[0] if len(ids) == 1 else {"$in": ids}
+
+
+async def _collector_display_names(ids) -> dict:
+    """user_id -> the name of the person who collected, as a report shows it: the same name a receipt prints (their employee name),
+    else the account name, else the e-mail, else the stored value. Two people who would show the same name get their e-mail added,
+    so several accountants or admins can always be told apart."""
+    ids = [i for i in set(ids) if i]
+    if not ids:
+        return {}
+    users = {u["user_id"]: u for u in await db.users.find({"user_id": {"$in": ids}}, {"_id": 0, "user_id": 1, "name": 1, "email": 1}).to_list(10000)}
+    emps = {e["user_id"]: e for e in await db.employees.find({"user_id": {"$in": ids}}, {"_id": 0, "user_id": 1, "first_name": 1, "last_name": 1}).to_list(10000)}
+    out = {}
+    for i in ids:
+        e, u = emps.get(i), users.get(i) or {}
+        full = f"{(e or {}).get('first_name', '')} {(e or {}).get('last_name', '')}".strip()
+        out[i] = full or u.get("name") or u.get("email") or i
+    seen: dict = {}
+    for i, n in out.items():
+        seen.setdefault(n.lower(), []).append(i)
+    for n, same in seen.items():
+        if len(same) > 1:
+            for i in same:
+                em = (users.get(i) or {}).get("email")
+                if em:
+                    out[i] = f"{out[i]} ({em})"
+    return out
 
 
 def _category_label(e: dict) -> str:
@@ -4525,6 +4571,11 @@ def _add_report_routes(slug: str, title: str, columns: list, rows_fn, file_prefi
     async def _rows(request: Request, params: dict):
         user = await require_roles(UserRole.ADMIN, UserRole.ACCOUNTANT)(request)
         params["academic_year"] = await enforce_session_scope(user, request, params.get("academic_year"), admin_all_sessions=True)
+        # Filters only some reports use (Collect By, Group By, Payment Status): passed on only when the caller sent them, so the
+        # other reports are untouched.
+        for extra in ("collected_by", "group_by", "payment_status"):
+            if request.query_params.get(extra):
+                params[extra] = request.query_params.get(extra)
         return await rows_fn(**params)
 
     async def json_ep(request: Request, duration: str = "all_time", start_date: Optional[str] = None,

@@ -549,6 +549,8 @@ class Announcement(BaseModel):
     target_type: str
     target_value: Optional[str] = None
     target_audiences: Optional[List[str]] = None  # subset of ["student","parent","teacher"]
+    target_section: Optional[str] = None          # with target_type "class": only this section of the class (blank = every section)
+    attachments: List[dict] = Field(default_factory=list)   # pictures / PDFs: {file_id, name, mime, size, stored, ...}
     priority: str = "normal"
     announcement_type: str = "general"  # general | homework | classwork
     created_by: str

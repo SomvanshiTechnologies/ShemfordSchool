@@ -19,42 +19,29 @@ ALLOWED_AUDIO_MIME = {
 }
 MAX_VOICE_NOTE_BYTES = 5 * 1024 * 1024  # 5 MB
 
+# Files that can be attached to an announcement: pictures and PDFs, viewed in the page (never offered for download)
+ATTACH_DIR = Path(__file__).parent.parent / "uploads" / "announcement_files"
+ATTACH_DIR.mkdir(parents=True, exist_ok=True)
+ATTACH_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif", "application/pdf": ".pdf"}
+MAX_ATTACH_BYTES = 10 * 1024 * 1024   # 10 MB each
+MAX_ATTACHMENTS = 5
+MAX_PDF_PAGES = 40
+
 router = APIRouter()
 
+
+def _public(ann: dict) -> dict:
+    """An announcement as the API returns it: its files are listed by id, name, type and size; where they are stored stays private."""
+    if ann and ann.get("attachments"):
+        ann = {**ann, "attachments": [{k: a.get(k) for k in ("file_id", "name", "mime", "size")} for a in ann["attachments"]]}
+    return ann
+
 # Fields an edit may change. Everything else (announcement_id, created_by, academic_year, is_active, created_at ...) is ignored.
-EDITABLE_ANNOUNCEMENT_FIELDS = ("title", "content", "priority", "target_type", "target_value", "target_audiences", "voice_note_id")
+EDITABLE_ANNOUNCEMENT_FIELDS = ("title", "content", "priority", "target_type", "target_value", "target_audiences", "target_section", "voice_note_id")
 
 
-@router.post("/announcements")
-async def create_announcement(request: Request):
-    user = await require_roles(UserRole.ADMIN, UserRole.TEACHER)(request)
-    body = await request.json()
-
-    # Tag the announcement with the session the admin is operating in, so it
-    # belongs to (and shows under) that academic year. Past (archived) years are
-    # read-only — block creating data while viewing them.
-    body.pop("academic_year", None)
-    # A teacher (non-admin) can only create in the active session; an admin
-    # creates in the session they are viewing. Prevents a hand-crafted header
-    # from stamping an announcement into a past session.
-    academic_year = await enforce_session_scope(user, request)
-    await ensure_session_writable(academic_year)
-    announcement = Announcement(**body, created_by=user["user_id"], academic_year=academic_year)
-    ann_dict = announcement.model_dump()
-    ann_dict["created_at"] = ann_dict["created_at"].isoformat()
-
-    await db.announcements.insert_one(ann_dict)
-    ann_dict.pop("_id", None)
-    return ann_dict
-
-
-@router.get("/announcements")
-async def get_announcements(
-    request: Request,
-    target_type: Optional[str] = None,
-    target_value: Optional[str] = None
-):
-    user = await get_current_user(request)
+async def _audience_query(user: dict) -> dict:
+    """The Mongo query for the announcements this user is an audience of (an admin sees them all)."""
     query = {"is_active": True}
 
     if user["role"] == UserRole.STUDENT:
@@ -67,19 +54,22 @@ async def get_announcements(
             {"target_type": "user", "target_value": user["user_id"]},
         ]
         if student_class:
-            query["$or"].append({"target_type": "class", "target_value": student_class})
+            # a class announcement with no section is for the whole class; with a section, only for that section
+            student_section = student.get("section") if student else None
+            query["$or"].append({"target_type": "class", "target_value": student_class,
+                                 "target_section": {"$in": [None, "", student_section]}})
         if student:
             query["$or"].append({"target_value": student.get("student_id")})
     elif user["role"] == UserRole.PARENT:
-        children = await db.students.find({"parent_id": user["user_id"]}, {"_id": 0, "class_name": 1}).to_list(20)
-        child_classes = list(set(c["class_name"] for c in children if c.get("class_name")))
+        children = await db.students.find({"parent_id": user["user_id"]}, {"_id": 0, "class_name": 1, "section": 1}).to_list(20)
+        child_places = {(c["class_name"], c.get("section")) for c in children if c.get("class_name")}
         query["$or"] = [
             {"target_type": "all"},
             {"target_type": "parent"},
             {"target_audiences": "parent"},
         ]
-        for cls in child_classes:
-            query["$or"].append({"target_type": "class", "target_value": cls})
+        for cls, sec in child_places:
+            query["$or"].append({"target_type": "class", "target_value": cls, "target_section": {"$in": [None, "", sec]}})
     elif user["role"] == UserRole.TEACHER:
         emp = await db.employees.find_one({"user_id": user["user_id"]}, {"_id": 0, "department": 1})
         user_dept = emp.get("department") if emp else None
@@ -104,6 +94,55 @@ async def get_announcements(
         if user_dept:
             or_clauses.append({"target_type": "department", "target_value": user_dept})
         query["$or"] = or_clauses
+    return query
+
+
+async def can_see_announcement(user: dict, announcement_id: str) -> bool:
+    """May this user open this announcement (and so its files and voice note)? Admin, the person who wrote it, or someone it was
+    addressed to."""
+    ann = await db.announcements.find_one({"announcement_id": announcement_id}, {"_id": 0, "created_by": 1, "is_active": 1})
+    if not ann or not ann.get("is_active", True):
+        return False
+    if user["role"] == UserRole.ADMIN or ann.get("created_by") == user["user_id"]:
+        return True
+    q = await _audience_query(user)
+    return bool(await db.announcements.find_one({**q, "announcement_id": announcement_id}, {"_id": 1}))
+
+
+@router.post("/announcements")
+async def create_announcement(request: Request):
+    user = await require_roles(UserRole.ADMIN, UserRole.TEACHER)(request)
+    body = await request.json()
+
+    # Tag the announcement with the session the admin is operating in, so it
+    # belongs to (and shows under) that academic year. Past (archived) years are
+    # read-only — block creating data while viewing them.
+    body.pop("academic_year", None)
+    body.pop("attachments", None)        # files are added only through the upload endpoint
+    # a section only means something together with a class
+    body["target_section"] = (str(body.get("target_section") or "").strip() or None) if body.get("target_type") == "class" else None
+    # A teacher (non-admin) can only create in the active session; an admin
+    # creates in the session they are viewing. Prevents a hand-crafted header
+    # from stamping an announcement into a past session.
+    academic_year = await enforce_session_scope(user, request)
+    await ensure_session_writable(academic_year)
+    announcement = Announcement(**body, created_by=user["user_id"], academic_year=academic_year)
+    ann_dict = announcement.model_dump()
+    ann_dict["created_at"] = ann_dict["created_at"].isoformat()
+
+    await db.announcements.insert_one(ann_dict)
+    ann_dict.pop("_id", None)
+    return ann_dict
+
+
+@router.get("/announcements")
+async def get_announcements(
+    request: Request,
+    target_type: Optional[str] = None,
+    target_value: Optional[str] = None
+):
+    user = await get_current_user(request)
+    query = await _audience_query(user)
 
     if target_type:
         if user["role"] in [UserRole.ADMIN, UserRole.TEACHER, UserRole.ACCOUNTANT]:
@@ -113,7 +152,7 @@ async def get_announcements(
             query["target_value"] = target_value
 
     announcements = await db.announcements.find(query, {"_id": 0}).sort("created_at", -1).to_list(100)
-    return announcements
+    return [_public(a) for a in announcements]
 
 
 @router.put("/announcements/{announcement_id}")
@@ -133,7 +172,7 @@ async def update_announcement(announcement_id: str, request: Request):
         await db.announcements.update_one({"announcement_id": announcement_id}, {"$set": changes})
         await create_audit_log("announcement", announcement_id, "update",
                                {k: {"old": existing.get(k), "new": v} for k, v in changes.items() if existing.get(k) != v}, user)
-    return await db.announcements.find_one({"announcement_id": announcement_id}, {"_id": 0})
+    return _public(await db.announcements.find_one({"announcement_id": announcement_id}, {"_id": 0}))
 
 
 @router.delete("/announcements/{announcement_id}")
@@ -222,3 +261,125 @@ async def attach_voice_note_to_announcement(
         "file_size": len(data),
         "mime_type": content_type,
     }
+
+
+# ── Files on an announcement: upload, remove, and VIEW-ONLY serving ───────────────────────────────
+
+def _check_image(data: bytes) -> bool:
+    try:
+        import io
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as im:
+            im.verify()
+        return True
+    except Exception:
+        return False
+
+
+@router.post("/announcements/{announcement_id}/attachments")
+async def add_attachment(announcement_id: str, request: Request, file: UploadFile = File(...)):
+    """Attach a picture or PDF (10 MB, up to 5 per announcement). Admin / teacher."""
+    user = await require_roles(UserRole.ADMIN, UserRole.TEACHER)(request)
+    ann = await db.announcements.find_one({"announcement_id": announcement_id}, {"_id": 0})
+    if not ann or not ann.get("is_active", True):
+        raise HTTPException(status_code=404, detail="Announcement not found.")
+    if len(ann.get("attachments") or []) >= MAX_ATTACHMENTS:
+        raise HTTPException(status_code=400, detail=f"An announcement can have at most {MAX_ATTACHMENTS} files.")
+    mime = (file.content_type or "").lower()
+    if mime not in ATTACH_TYPES:
+        raise HTTPException(status_code=400, detail="Only pictures (JPG, PNG, WebP, GIF) and PDF files can be attached.")
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="The file is empty.")
+    if len(data) > MAX_ATTACH_BYTES:
+        raise HTTPException(status_code=413, detail="The file is larger than 10 MB.")
+    # trust the content, not the label
+    if mime == "application/pdf":
+        if not data.startswith(b"%PDF"):
+            raise HTTPException(status_code=400, detail="That is not a valid PDF file.")
+    elif not _check_image(data):
+        raise HTTPException(status_code=400, detail="That is not a valid picture.")
+    file_id = f"af_{uuid.uuid4().hex[:12]}"
+    stored = f"{file_id}{ATTACH_TYPES[mime]}"
+    (ATTACH_DIR / stored).write_bytes(data)
+    name = Path(file.filename or "file").name[:120] or "file"
+    entry = {"file_id": file_id, "name": name, "mime": mime, "size": len(data), "stored": stored, "uploaded_by": user["user_id"],
+             "uploaded_at": datetime.now(timezone.utc).isoformat()}
+    await db.announcements.update_one({"announcement_id": announcement_id}, {"$push": {"attachments": entry}})
+    await create_audit_log("announcement", announcement_id, "attach_file", {"file": name, "size": len(data), "type": mime}, user)
+    return {k: entry[k] for k in ("file_id", "name", "mime", "size")}
+
+
+@router.delete("/announcements/{announcement_id}/attachments/{file_id}")
+async def remove_attachment(announcement_id: str, file_id: str, request: Request):
+    """Take a file off an announcement (it is deleted from the server too). Admin / teacher."""
+    user = await require_roles(UserRole.ADMIN, UserRole.TEACHER)(request)
+    ann = await db.announcements.find_one({"announcement_id": announcement_id}, {"_id": 0})
+    att = next((a for a in (ann or {}).get("attachments") or [] if a.get("file_id") == file_id), None)
+    if not att:
+        raise HTTPException(status_code=404, detail="File not found on this announcement.")
+    await db.announcements.update_one({"announcement_id": announcement_id}, {"$pull": {"attachments": {"file_id": file_id}}})
+    try:
+        (ATTACH_DIR / att["stored"]).unlink(missing_ok=True)
+    except OSError:
+        pass
+    await create_audit_log("announcement", announcement_id, "remove_file", {"file": att.get("name")}, user)
+    return {"message": "File removed", "file_id": file_id}
+
+
+async def _attachment_for(announcement_id: str, file_id: str, request: Request):
+    user = await get_current_user(request)
+    if not await can_see_announcement(user, announcement_id):
+        raise HTTPException(status_code=403, detail="You do not have access to this file.")
+    ann = await db.announcements.find_one({"announcement_id": announcement_id}, {"_id": 0, "attachments": 1})
+    att = next((a for a in (ann or {}).get("attachments") or [] if a.get("file_id") == file_id), None)
+    path = (ATTACH_DIR / att["stored"]) if att else None
+    if not att or not path.exists():
+        raise HTTPException(status_code=404, detail="File not found.")
+    return user, att, path
+
+
+_VIEW_ONLY_HEADERS = {"Content-Disposition": "inline", "Cache-Control": "private, no-store, max-age=0", "X-Content-Type-Options": "nosniff"}
+
+
+@router.get("/announcements/{announcement_id}/attachments/{file_id}")
+async def view_attachment(announcement_id: str, file_id: str, request: Request):
+    """A picture on an announcement, for viewing in the page. Only someone the announcement is for (or its writer / an admin) gets it.
+    PDFs are not sent as a file: their pages come from /pages/{n} as pictures."""
+    from fastapi.responses import FileResponse
+    _user, att, path = await _attachment_for(announcement_id, file_id, request)
+    if att["mime"] == "application/pdf":
+        raise HTTPException(status_code=400, detail="A PDF is shown page by page.")
+    return FileResponse(path, media_type=att["mime"], headers=_VIEW_ONLY_HEADERS)
+
+
+@router.get("/announcements/{announcement_id}/attachments/{file_id}/pages")
+async def attachment_pages(announcement_id: str, file_id: str, request: Request):
+    """How many pages a PDF attachment has (at most 40 are shown)."""
+    _user, att, path = await _attachment_for(announcement_id, file_id, request)
+    if att["mime"] != "application/pdf":
+        return {"pages": 1}
+    try:
+        import pymupdf
+    except ImportError:
+        raise HTTPException(status_code=501, detail="PDF viewing is not available on this server.")
+    with pymupdf.open(str(path)) as doc:
+        return {"pages": min(doc.page_count, MAX_PDF_PAGES), "total_pages": doc.page_count}
+
+
+@router.get("/announcements/{announcement_id}/attachments/{file_id}/pages/{page}")
+async def attachment_page_image(announcement_id: str, file_id: str, page: int, request: Request):
+    """One page of a PDF attachment, drawn as a picture."""
+    from fastapi.responses import Response
+    _user, att, path = await _attachment_for(announcement_id, file_id, request)
+    if att["mime"] != "application/pdf":
+        raise HTTPException(status_code=400, detail="Not a PDF.")
+    try:
+        import pymupdf
+    except ImportError:
+        raise HTTPException(status_code=501, detail="PDF viewing is not available on this server.")
+    with pymupdf.open(str(path)) as doc:
+        if page < 1 or page > min(doc.page_count, MAX_PDF_PAGES):
+            raise HTTPException(status_code=404, detail="No such page.")
+        png = doc[page - 1].get_pixmap(matrix=pymupdf.Matrix(1.8, 1.8), alpha=False).tobytes("png")
+    return Response(content=png, media_type="image/png", headers=_VIEW_ONLY_HEADERS)

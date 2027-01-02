@@ -1,14 +1,14 @@
-"""Income and expense entries, with the groups they belong to.
+"""Income entries, with the groups they belong to. (Expense entries and reports were removed.)
 
 Confirmed defaults
-  * Admin and Accountant can add income and expense entries; only Admin can cancel one, and only Admin manages groups.
+  * Admin and Accountant can add income entries; only Admin can cancel one, and only Admin manages groups.
   * An entry has a date, group, amount, payer/payee, payment mode, reference and remark. Entries are never deleted or
     edited: a mistake is cancelled with a reason (kept, shown only when asked for) and re-entered.
   * No bill attachments.
-  * Fee collections feed Income automatically (group "Fees") and paid payroll feeds Expense automatically (group
-    "Salaries"), so those two groups are system groups: nobody types entries into them (that would double count).
+  * Fee collections feed Income automatically (group "Fees"), so that is a system group: nobody types entries into it (that
+    would double count).
   * Admin and accountant may back-date an entry; nobody can future-date it.
-Reports (Income, Income Group, Expense, Expense Group, Income Expense Balance) read these entries; see fees_reports_extra.
+Reports (Income, Income Group) read these entries; see fees_reports_extra.
 """
 import re
 import uuid
@@ -23,12 +23,11 @@ from models import UserRole
 
 router = APIRouter()
 
-KINDS = ("income", "expense")
+KINDS = ("income",)
 PAYMENT_MODES = ["cash", "upi", "bank_transfer", "cheque", "card", "online", "other"]
-SYSTEM_GROUPS = {"income": "Fees", "expense": "Salaries"}
+SYSTEM_GROUPS = {"income": "Fees"}
 DEFAULT_GROUPS = {
     "income": ["Fees", "Donations", "Rent", "Other"],
-    "expense": ["Salaries", "Utilities", "Maintenance", "Stationery", "Events", "Other"],
 }
 
 
@@ -58,7 +57,7 @@ async def ensure_default_groups():
 def _kind(v) -> str:
     k = (v or "").strip().lower()
     if k not in KINDS:
-        raise HTTPException(status_code=400, detail="kind must be income or expense")
+        raise HTTPException(status_code=400, detail="kind must be income")
     return k
 
 
@@ -126,7 +125,7 @@ async def add_entry(request: Request):
         raise HTTPException(status_code=400, detail=f"The group '{group['name']}' is disabled.")
     if group.get("system"):
         raise HTTPException(status_code=400, detail=f"'{group['name']}' is filled in automatically from "
-                            f"{'fee collections' if kind == 'income' else 'paid payroll'}; choose another group.")
+                            "fee collections; choose another group.")
     try:
         amount = round(float(body.get("amount")), 2)
     except (TypeError, ValueError):
@@ -144,8 +143,6 @@ async def add_entry(request: Request):
     if mode not in PAYMENT_MODES:
         raise HTTPException(status_code=400, detail="Choose a valid payment mode.")
     party = _clean(body.get("party"), 100)
-    if kind == "expense" and not party:
-        raise HTTPException(status_code=400, detail="Enter who was paid.")
     doc = {
         "entry_id": f"fe_{uuid.uuid4().hex[:12]}", "kind": kind, "group_id": group["group_id"], "group_name": group["name"],
         "date": d.isoformat(), "amount": amount, "party": party, "payment_mode": mode, "reference": _clean(body.get("reference"), 60),

@@ -43,7 +43,10 @@ async def stream_voice_note(voice_note_id: str, request: Request):
         ann = await db.announcements.find_one({"announcement_id": entity_id}, {"_id": 0})
         if not ann or not ann.get("is_active", True):
             raise HTTPException(status_code=404, detail="Parent announcement not found.")
-        # Any authenticated user who can reach announcements may stream its voice note
+        # only someone the announcement is for (or its writer / an admin) may hear its voice note
+        from routes.announcements import can_see_announcement
+        if not await can_see_announcement(user, entity_id):
+            raise HTTPException(status_code=403, detail="Access denied to this voice note.")
     elif entity_type == "message":
         msg = await db.messages.find_one({"message_id": entity_id}, {"_id": 0})
         if not msg:
@@ -63,8 +66,9 @@ async def stream_voice_note(voice_note_id: str, request: Request):
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="Voice note file not found on server.")
 
+    # played in the page; never offered as a download and never kept by the browser
     return FileResponse(
         path=str(file_path),
         media_type=vn.get("mime_type", "audio/webm"),
-        filename=file_path.name,
+        headers={"Content-Disposition": "inline", "Cache-Control": "private, no-store, max-age=0", "X-Content-Type-Options": "nosniff"},
     )
